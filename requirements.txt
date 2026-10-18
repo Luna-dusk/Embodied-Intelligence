@@ -1,0 +1,16 @@
+﻿# pose_squat 运行环境（Windows / Python 3.11）
+# 安装：pip install -r requirements.txt
+# CUDA 12.8 版 torch 走 PyTorch 官方源；只用 CPU 可删掉 --extra-index-url 和 +cu128
+--extra-index-url https://download.pytorch.org/whl/cu128
+
+torch==2.11.0+cu128
+torchvision==0.26.0+cu128
+ultralytics==8.4.146
+opencv-python==5.0.0.93
+numpy==2.4.6
+PyYAML==6.0.3
+Pillow==12.3.0
+requests==2.34.2
+
+# 开发 / 测试
+pytest==9.1.1
