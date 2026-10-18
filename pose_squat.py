@@ -48,6 +48,7 @@ from ultralytics import YOLO
 from config import get_llm_api_key, load_config
 from pose_rules import SIDE_CN, create_engine
 from pose_rules.base import SKIP_REASON_CN
+from voice import VoiceEngine
 
 # 两个队列 + 一个停止信号：主线程 与 LLM 线程 的桥梁
 event_queue = queue.Queue()       # 主线程 -> LLM 线程：事件（每完成一次动作一条）
@@ -503,6 +504,10 @@ def build_parser():
                         help="最多跑这么多秒后自动退出（0 或留空 = 不限）")
     parser.add_argument("--action-mode", default=None,
                         help="覆盖文件顶部的 ACTION_MODE，如 legs / arms / squat / auto")
+    parser.add_argument("--voice", action=argparse.BooleanOptionalAction, default=None,
+                        help="语音播报（--voice 开，--no-voice 关；留空则用 config.yaml）")
+    parser.add_argument("--test-voice", action="store_true",
+                        help="只测语音：播报一句示例后退出（不打开摄像头）")
     return parser
 
 
@@ -557,6 +562,22 @@ def main(argv=None):
     pose_cfg = cfg.get("pose") or {}
     pose_kp_conf = float(pose_cfg.get("conf_thres", 0.5))
     pose_min_kp = int(pose_cfg.get("min_kp", 8))   # 完整人形至少要有这么多高置信关键点
+    voice_cfg = cfg.get("voice") or {}
+
+    if args.test_voice:
+        tester = VoiceEngine(
+            enabled=True,
+            backend=str(voice_cfg.get("backend", "auto")),
+            voice_name=str(voice_cfg.get("voice", "")),
+            rate=int(voice_cfg.get("rate", 165)),
+            volume=float(voice_cfg.get("volume", 1.0)),
+        )
+        time.sleep(0.8)                     # 等后台线程把 SAPI 初始化完
+        tester.say_feedback("语音测试：第十二次，很好，保持背部挺直。")
+        time.sleep(4.0)
+        tester.close()
+        print("语音测试结束。没听到声音的话，检查系统音量 / 默认输出设备。")
+        return 0
 
     # 1. 加载姿态估计模型
     model = YOLO(model_path)
@@ -573,6 +594,15 @@ def main(argv=None):
     active = resolve_active_exercises(cfg, action_mode)
     engines = [create_engine(name, cfg) for name in active]
     engine_by_name = {eng.name: eng for eng in engines}
+    voice = VoiceEngine(
+        enabled=(bool(voice_cfg.get("enabled", True)) if args.voice is None else args.voice),
+        backend=str(voice_cfg.get("backend", "auto")),
+        voice_name=str(voice_cfg.get("voice", "")),
+        rate=int(voice_cfg.get("rate", 165)),
+        volume=float(voice_cfg.get("volume", 1.0)),
+        announce_reps=bool(voice_cfg.get("announce_reps", True)),
+        announce_feedback=bool(voice_cfg.get("announce_feedback", True)),
+    )
     recorder = CsvRecorder(csv_path)
 
     # 可重入：清掉上一次运行残留的停止信号 / 队列，保证 LLM 线程这次能正常起来。
@@ -669,6 +699,7 @@ def main(argv=None):
                         print("[Event] 第{}次 {} side={} min_angle={:.1f}° 用时{:.2f}s".format(
                             event["count"], event["exercise"], event["side"],
                             event["min_angle"], event.get("duration") or 0.0))
+                        voice.say_rep("第{}次".format(event["count"]))
                 # 画骨架：每个引擎只画自己的关节，互不干扰
                 if pose_valid:
                     frame = eng.draw_skeleton(frame, keypoints)
@@ -687,6 +718,7 @@ def main(argv=None):
                 while True:
                     fb = feedback_queue.get_nowait()
                     current_feedback = (fb["text"], time.time() + show_sec)
+                    voice.say_feedback(fb["text"])
             except queue.Empty:
                 pass
 
@@ -760,6 +792,7 @@ def main(argv=None):
         worker.join(timeout=2.0)
         source.release()
         recorder.close()
+        voice.close()
         if show:
             cv2.destroyAllWindows()
 

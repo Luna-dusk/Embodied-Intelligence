@@ -78,3 +78,13 @@ llm:
 feedback:
   cooldown_sec: 8            # 两条点评最小间隔
   show_sec: 5                # 单条点评在屏上停留时长
+
+# 语音播报（Windows SAPI5，离线；中文音色用系统自带的 Huihui）
+voice:
+  enabled: true              # 总开关；也可以用 --voice / --no-voice 临时覆盖
+  backend: auto              # auto / sapi / none（none = 不出声，便于安静调试）
+  voice: ""                  # 留空自动选中文（Huihui）；也可填 "Huihui" / "Zira"
+  rate: 165                 # 语速
+  volume: 1.0                # 音量 0~1
+  announce_reps: true        # 每次动作报数：“第 12 次”
+  announce_feedback: true    # 播报教练点评（报数优先，点评排队）

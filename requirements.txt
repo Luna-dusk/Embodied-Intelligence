@@ -12,5 +12,10 @@ PyYAML==6.0.3
 Pillow==12.3.0
 requests==2.34.2
 
+# 语音播报（Windows SAPI5）
+pyttsx3==2.99
+comtypes==1.4.17
+pywin32==312
+
 # 开发 / 测试
 pytest==9.1.1

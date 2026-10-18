@@ -33,6 +33,7 @@ _ENV_OVERRIDES = {
     "FEEDBACK_SHOW_SEC": ("feedback", "show_sec"),
     "POSE_SOURCE": ("runtime", "source"),
     "POSE_IMGSZ": ("runtime", "imgsz"),
+    "VOICE_ENABLED": ("voice", "enabled"),
 }
 
 # 内置兜底默认值：config.yaml 缺失或字段没写时用它，保证脚本永远能跑起来。
@@ -73,6 +74,8 @@ _DEFAULTS = {
         "max_tokens": 60,
     },
     "feedback": {"cooldown_sec": 8, "show_sec": 5},
+    "voice": {"enabled": True, "backend": "auto", "voice": "", "rate": 165,
+              "volume": 1.0, "announce_reps": True, "announce_feedback": True},
 }
 
 
