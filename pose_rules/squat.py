@@ -112,3 +112,40 @@ class SquatRuleEngine(BaseRuleEngine):
         ).format(n=event["count"], side=side, ang=event["min_angle"],
                  target=event.get("target_angle", self.down_angle),
                  tempo=tempo_txt, lr=lr_txt, asym=asym_txt, trend=trend_txt)
+
+    # ---- 双侧性约束（可选）----
+    # 深蹲是双腿同时下蹲；高抬腿只有一条腿弯，不约束的话抬一次腿就会被记成一次深蹲
+    # （实测多动作视频里，深蹲数恰好是高抬腿数的一半）。
+    require_both_legs = True
+
+    def update(self, keypoints):
+        from .base import joint_angle
+
+        if not hasattr(self, "_leg_min"):
+            self._leg_min = {}
+        if keypoints is not None:
+            for _name, _a, _b, _c in self.joints:
+                _ang, _conf = joint_angle(keypoints, _a, _b, _c, self.conf_thres)
+                if _ang is not None:
+                    self._leg_min[_name] = min(self._leg_min.get(_name, 999.0), _ang)
+
+        side, angle, events = super().update(keypoints)
+        if not self.require_both_legs or not events:
+            return side, angle, events
+
+        kept = []
+        for event in events:
+            if event.get("type") != "rep":
+                kept.append(event)
+                continue
+            left = self._leg_min.get("left")
+            right = self._leg_min.get("right")
+            # 两侧都测到了，但有一侧没弯够 -> 这不是深蹲（多半在抬腿），丢弃
+            if left is not None and right is not None and (
+                    left >= self.up_angle or right >= self.up_angle
+):
+                self.count = max(0, self.count - 1)
+            else:
+                kept.append(event)
+        self._leg_min.clear()
+        return side, angle, kept

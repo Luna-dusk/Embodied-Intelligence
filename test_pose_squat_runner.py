@@ -22,7 +22,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 pytest.importorskip("ultralytics", reason="主程序 import 需要 ultralytics")
 pytest.importorskip("cv2", reason="主程序 import 需要 opencv")
 
-from pose_squat import pick_person  # noqa: E402
+from pose_squat import event_is_stale, pick_person  # noqa: E402
 
 
 # ====================== 假 result（只实现 pick_person 用到的那几个接口）======================
@@ -120,3 +120,66 @@ def test_low_confidence_keypoints_are_flagged_invalid():
     out, area, count, valid = pick_person(_Result(keypoints=keypoints, boxes=boxes))
     assert out is not None and count == 1
     assert valid is False, "关键点不够时不能当成完整人形，否则会拿假骨架计数"
+
+
+# ====================== 点评事件的新旧判断（视频模式不再整批丢弃） ======================
+
+
+def test_wall_ts_wins_over_video_ts():
+    """视频模式下 ts 是视频时间，必须靠 wall_ts 判断新旧。"""
+    now = 1_800_000_000.0
+    assert event_is_stale({"ts": 12.3, "wall_ts": now - 0.2}, now) is False
+    assert event_is_stale({"ts": 12.3, "wall_ts": now - 5.0}, now) is True
+
+
+def test_video_time_base_is_never_stale():
+    """只有视频时间基准的 ts（没有 wall_ts）时，不能误判成过期而丢掉点评。"""
+    assert event_is_stale({"ts": 12.3}, 1_800_000_000.0) is False
+
+
+def test_epoch_ts_still_expires():
+    """正常墙上时间戳仍然要能判过期（队列积压时别放马后炮）。"""
+    now = 1_800_000_000.0
+    assert event_is_stale({"ts": now - 0.5}, now) is False
+    assert event_is_stale({"ts": now - 10.0}, now) is True
+
+
+# ====================== 构图提示（窗口/缺人形） ======================
+def test_missing_part_hint_translates_gap_to_action():
+    from pose_squat import missing_part_hint
+
+    kp = np.zeros((17, 3))
+    kp[:, 2] = 0.9
+    assert missing_part_hint(kp) == "", "全身可见时不该提示"
+
+    head_out = kp.copy()
+    head_out[0:5, 2] = 0.0                       # 头部五个点全部丢失
+    assert "头部" in missing_part_hint(head_out)
+
+    feet_out = kp.copy()
+    feet_out[15:17, 2] = 0.0                     # 脚踝丢失
+    assert "脚" in missing_part_hint(feet_out)
+
+    all_out = kp.copy()
+    all_out[:, 2] = 0.0
+    assert "后退" in missing_part_hint(all_out)
+
+    assert missing_part_hint(None) == ""
+
+
+# ====================== 窗口：按屏幕等比缩小 ======================
+def test_fit_scale_only_shrinks_when_needed():
+    """屏幕够大时不缩；竖屏/4K 素材超出时按比例缩到屏幕内。"""
+    import pose_squat as ps
+    original = ps.screen_workarea
+    try:
+        ps.screen_workarea = lambda fallback=(1920, 1080): (2560, 1600)
+        assert ps.fit_scale(1280, 720) == 1.0, "16:9 小图不该缩"
+        assert ps.fit_scale(720, 1280) == 1.0, "1600-120=1480 > 1280，不该缩"
+
+        ps.screen_workarea = lambda fallback=(1920, 1080): (1366, 768)
+        scale = ps.fit_scale(720, 1280)          # 高度受限于 768-120=648
+        assert 0.50 < scale < 0.52, scale
+        assert 720 * scale < 1366 and 1280 * scale < 768
+    finally:
+        ps.screen_workarea = original

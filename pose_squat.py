@@ -5,6 +5,7 @@
 ----
     config.yaml          阈值 / 模型路径 / LLM 参数 / 运行时段（API Key 不在其中）
     config.py            配置加载；API Key 只从环境变量 LLM_API_KEY 读
+    voice.py             语音播报（Windows SAPI5，后台线程，离线；失败自动降级）
     pose_rules/          计数规则：基类 BaseRuleEngine + 各动作子类
       ├─ base.py         通用状态机 / 几何工具 / 骨架绘制
       ├─ squat.py        深蹲专属（阈值、点评措辞、提示词）
@@ -30,11 +31,16 @@
     python pose_squat.py --source 动作视频.mp4 --no-show  # 跑视频、不开窗口（复盘/评测）
     python pose_squat.py --source 动作视频.mp4 --no-show --csv reps.csv --max-seconds 120
 
+    # 语音播报（开关在 config.yaml 的 voice 段；--no-voice 可临时静音）
+    python pose_squat.py --test-voice                     # 只播一句测试，不打开摄像头
+
 退出：在视频窗口里按 q 键；无头模式跑完视频自动退出。
 """
 
 import argparse
+import collections
 import csv
+import json
 import os
 import queue
 import sys
@@ -43,12 +49,17 @@ import time
 
 import cv2
 import numpy as np
-from ultralytics import YOLO
 
 from config import get_llm_api_key, load_config
+from session_stats import SessionStats, enable_file_log
+from ultralytics import YOLO
+
+ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
+import person_select
+from person_select import PersonSelector, pick_person_tracked
 from pose_rules import SIDE_CN, create_engine
 from pose_rules.base import SKIP_REASON_CN
-from voice import VoiceEngine
+from voice import BeepPlayer, VoiceEngine
 
 # 两个队列 + 一个停止信号：主线程 与 LLM 线程 的桥梁
 event_queue = queue.Queue()       # 主线程 -> LLM 线程：事件（每完成一次动作一条）
@@ -76,6 +87,10 @@ ACTION_MODE_PRESETS = {
     "curl": ["curl"],
     "stand": ["stand"],
     "hand_raise": ["hand_raise"],
+    "jumping_jack": ["jumping_jack"],
+    "shallow_squat": ["shallow_squat"],
+    "cardio": ["jumping_jack", "high_knee"],
+    "high_knee": ["high_knee"],
     "all": ["squat", "stand", "curl", "hand_raise"],
     "auto": None,                 # None -> 交给 config.yaml 的 active_exercises
 }
@@ -89,10 +104,30 @@ def resolve_active_exercises(cfg, mode=None):
     """
     mode = ACTION_MODE if mode is None else mode
     names = ACTION_MODE_PRESETS.get(mode)
-    if not names:
-        if mode not in ACTION_MODE_PRESETS:
-            print("[Warn] 未知 ACTION_MODE={!r}，回退到 config.yaml 的 active_exercises。".format(mode))
-        names = cfg.get("active_exercises") or ["squat"]
+    if names:
+        return list(names)
+
+    # 支持任意组合：--action-mode squat,high_knee 或 squat+high_knee
+    if mode not in (None, "auto") and isinstance(mode, str):
+        parts = [p.strip() for p in mode.replace("+", ",").replace(" ", ",").split(",") if p.strip()]
+        if parts:
+            from pose_rules import create_engine
+            known, unknown = [], []
+            for name in parts:
+                try:
+                    create_engine(name, cfg)      # 能建出来才算合法动作
+                    known.append(name)
+                except Exception:
+                    unknown.append(name)
+            if unknown:
+                print("[Warn] 未知动作：{}".format("、".join(unknown)))
+            if known:
+                print("[动作] 指定组合：{}".format(" + ".join(known)))
+                return known
+
+    if mode not in ACTION_MODE_PRESETS:
+        print("[Warn] 未知 ACTION_MODE={!r}，回退到 config.yaml 的 active_exercises。".format(mode))
+    names = cfg.get("active_exercises") or ["squat"]
     return list(names)
 
 
@@ -109,6 +144,10 @@ class CameraSource:
 
     def __init__(self, index=0, width=640, height=480, fourcc="MJPG"):
         backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+        # 记住打开参数，断线重连时要用同样的一组重新打开
+        self.index, self._backend = index, backend
+        self._want = (width, height, fourcc)
+        self.reconnects = 0
         self.cap = cv2.VideoCapture(index, backend)
         try:
             # 先定 FOURCC 再定分辨率：不指定格式时，很多相机给的是又软又糊的一路。
@@ -119,7 +158,7 @@ class CameraSource:
             if height:
                 self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
             self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        except Exception:  # noqa: BLE001 某些后端不支持这些属性
+        except Exception:
             pass
         if not self.cap.isOpened():
             raise RuntimeError("无法打开摄像头 {}！请检查是否被占用，或把索引改成 1 / 2 再试。".format(index))
@@ -133,24 +172,83 @@ class CameraSource:
         self._thread.start()
 
     def _loop(self):
+        lost_since = 0.0          # 连续读不到帧的起始时刻
+        dark_since = 0.0          # 连续全黑的起始时刻
         while not self._stop.is_set():
             ok, frame = self.cap.read()
             if not ok:
+                now = time.time()
+                if not lost_since:
+                    lost_since = now
+                # 设备被禁用时 read() 每次可能阻塞近 1 秒，所以按"时间"判定而不是帧数
+                if now - lost_since >= 1.0:
+                    lost_since = 0.0
+                    if self._reopen():
+                        self.reconnects += 1
+                        print("[相机] 已重新连接（第 {} 次）".format(self.reconnects))
                 time.sleep(0.01)
                 continue
+
+            # 摄像头被禁用/拔掉时，驱动往往不返回 False，而是持续给全黑帧。
+            # 只看 ok 会一直"显示黑屏但认为一切正常"，所以用亮度兜底。
+            if float(frame.mean()) < 3.0:
+                now = time.time()
+                if not dark_since:
+                    dark_since = now
+                if now - dark_since >= 1.5:
+                    dark_since = 0.0
+                    if self._reopen():
+                        self.reconnects += 1
+                        print("[相机] 检测到黑屏，已重新连接（第 {} 次）".format(self.reconnects))
+                with self._lock:
+                    self._frame = frame
+                time.sleep(0.01)
+                continue
+
+            lost_since = 0.0
+            dark_since = 0.0
             with self._lock:
                 self._frame = frame
+
+    def _reopen(self):
+        """掉线后重建采集对象；成功返回 True。"""
+        try:
+            self.cap.release()
+        except Exception:
+            pass
+        time.sleep(0.3)
+        try:
+            self.cap = cv2.VideoCapture(self.index, self._backend)
+            if not self.cap.isOpened() and self._backend != cv2.CAP_ANY:
+                # DSHOW 在设备刚恢复时可能按索引打不开，退回默认后端（MSMF）再试一次
+                self.cap.release()
+                self.cap = cv2.VideoCapture(self.index)
+            width, height, fourcc = self._want
+            if fourcc:
+                self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*fourcc))
+            if width:
+                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
+            if height:
+                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+            self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            return bool(self.cap.isOpened())
+        except Exception:
+            return False
 
     def read(self):
         with self._lock:
             return None if self._frame is None else self._frame.copy()
+
+    def reopen(self):
+        """外部主动重连（预留接口）。"""
+        return self._reopen()
 
     def release(self):
         self._stop.set()
         self._thread.join(timeout=1.0)
         try:
             self.cap.release()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
@@ -174,7 +272,7 @@ class VideoFileSource:
     def release(self):
         try:
             self.cap.release()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
@@ -192,57 +290,79 @@ def make_source(spec, cfg):
     return VideoFileSource(token)
 
 
+WINDOW_NAME = "Pose Squat Counter"
+
+def screen_workarea(fallback=(1920, 1080)):
+    """返回可用屏幕尺寸（粗略扣掉标题栏/任务栏）。拿不到就返回兜底值。"""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        width = int(user32.GetSystemMetrics(0))
+        height = int(user32.GetSystemMetrics(1))
+        if width > 0 and height > 0:
+            return width, height
+    except Exception:
+        pass
+    return fallback
+
+
+def fit_scale(frame_w, frame_h, reserve_h=120, reserve_w=60):
+    """算出"塞进屏幕"所需的缩放比（<=1）。"""
+    screen_w, screen_h = screen_workarea()
+    max_h = max(240, screen_h - reserve_h)
+    max_w = max(320, screen_w - reserve_w)
+    return min(1.0, max_h / max(1, frame_h), max_w / max(1, frame_w))
+
+# 关键点分组：用来判断"人没完整入镜时，缺的是哪一块"
+_KP_GROUPS = (
+    ("头部", (0, 1, 2, 3, 4)),
+    ("肩臂", (5, 6, 7, 8, 9, 10)),
+    ("髋部", (11, 12)),
+    ("膝盖", (13, 14)),
+    ("脚踝", (15, 16)),
+)
+
+
+def missing_part_hint(keypoints, conf_thres=0.5):
+    """按缺失的关键点分组，给一句可执行的构图建议；没缺就返回空串。
+
+    原来只会说"未检测到完整人形"，用户不知道该后退、抬高还是放低镜头 ——
+    这条提示把"缺哪一块"翻译成动作。
+    """
+    if keypoints is None:
+        return ""
+    conf = keypoints[:, 2]
+    missing = [name for name, idx in _KP_GROUPS
+               if (conf[list(idx)] >= conf_thres).sum() == 0]
+    if not missing:
+        return ""
+    head_out = "头部" in missing
+    feet_out = "脚踝" in missing
+    if head_out and feet_out:
+        return "头和脚都没进画面：请后退约 1 米，让整个人进画面"
+    if head_out:
+        return "头部没进画面：请后退或把镜头抬高"
+    if feet_out:
+        return "脚没进画面：请后退或把镜头放低"
+    return "缺少{}：请后退，让整个人进入画面".format("、".join(missing))
+
+
 def pick_person(result, conf_thres=0.5, kp_conf=0.5, min_kp=8):
     """从一帧推理结果里挑「最该被跟踪的那个人」。
 
-    原实现直接取 ``keypoints.data[0]``（ultralytics 按置信度排序的第一个人）：
-    画面里有人走过、或自己被遮挡时就会切到别人身上，动作计数直接串。
-    这里改成：
+    实现已移到 ``person_select.py``，这里保留同名函数做兼容入口
+    （``from pose_squat import pick_person`` 的老写法照旧可用）：
+
     * 按检测框面积选主体（面积最大 ≈ 离镜头最近的人）；
     * 只认「检测框置信度达标 **且** 高置信关键点数够多」的检测 —— 海报 / 人影 /
-      杂物常常也能被当成“人”，但它们只有零星几个关键点，靠这条滤掉；
-      否则你一个人也会被报“画面里有两个人”，甚至拿到一张乱七八糟的假骨架。
-    拿不到框、或框与关键点数量不匹配时退回置信度最高那个，保证永远有输出。
+      杂物常常也能被当成"人"，但它们只有零星几个关键点，靠这条滤掉；
+    * 拿不到框、或框与关键点数量不匹配时退回置信度最高那个，保证永远有输出。
 
     返回 ``(keypoints | None, box_area | None, person_count, valid)``。
-    ``valid`` 表示选中的这个人是「框置信度达标 + 高置信关键点够多」的严格结果；
-    为 False 说明是靠兜底逻辑硬选出来的（置信度不够 / 关键点太少），
+    ``valid`` 为 False 说明是靠兜底逻辑硬选出来的（置信度不够 / 关键点太少），
     主程序应当暂停计数，而不是拿这副半截骨架去算角度。
     """
-    keypoints = getattr(result, "keypoints", None)
-    data = getattr(keypoints, "data", None)
-    if data is None or len(data) == 0:
-        return None, None, 0, False
-
-    count = len(data)
-    boxes = getattr(result, "boxes", None)
-    xyxy = getattr(boxes, "xyxy", None) if boxes is not None else None
-    if xyxy is None or len(xyxy) != count:
-        return data[0].cpu().numpy(), None, count, False
-
-    corners = xyxy.cpu().numpy()
-    areas = (corners[:, 2] - corners[:, 0]) * (corners[:, 3] - corners[:, 1])
-
-    conf = getattr(boxes, "conf", None)
-    if conf is not None and len(conf) == count:
-        confs = conf.cpu().numpy()
-    else:
-        confs = np.ones(count, dtype=float)
-
-    # 高置信关键点个数：真人通常有一批；海报 / 人影 / 杂物往往只有零星几个。
-    kp_score = (data[:, :, 2].cpu().numpy() >= float(kp_conf)).sum(axis=1)
-
-    # 先按「置信度达标 + 关键点够多」筛；没有再退回「置信度达标」；还没有才取最大框。
-    # 只有第一档才算“完整人形”，后两档都是保底输出，valid=False。
-    strict = np.where((confs >= float(conf_thres)) & (kp_score >= int(min_kp)))[0]
-    keep = strict
-    if keep.size == 0:
-        keep = np.where(confs >= float(conf_thres))[0]
-    if keep.size == 0:
-        keep = np.array([int(areas.argmax())])
-    index = int(keep[areas[keep].argmax()])
-    valid = bool(strict.size) and bool(index in set(int(x) for x in strict))
-    return data[index].cpu().numpy(), float(areas[index]), int(keep.size), valid
+    return person_select.pick_person(result, conf_thres, kp_conf, min_kp)
 
 
 # ====================== 事件落 CSV（复盘 / 评测用）======================
@@ -271,7 +391,8 @@ class CsvRecorder:
         row = {}
         for key in self.FIELDS:
             if key == "time":
-                row[key] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(event.get("ts") or time.time()))
+                stamp = event.get("wall_ts") or event.get("ts") or time.time()
+                row[key] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp))
                 continue
             value = event.get(key)
             if isinstance(value, float):
@@ -317,9 +438,9 @@ class CnTextRenderer:
                     try:
                         font = ImageFont.truetype(path, size)
                         break
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         continue
-        except Exception:  # noqa: BLE001 Pillow 没装
+        except Exception:
             font = None
         self._fonts[size] = font
         return font
@@ -338,7 +459,7 @@ class CnTextRenderer:
                 draw = ImageDraw.Draw(probe)
                 try:
                     bbox = draw.textbbox((0, 0), text, font=font)
-                except Exception:  # noqa: BLE001 老版本 Pillow
+                except Exception:
                     w, h = draw.textsize(text, font=font)
                     bbox = (0, 0, w, h)
                 w, h = int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])
@@ -347,7 +468,7 @@ class CnTextRenderer:
                     (pad - bbox[0], pad - bbox[1]), text, font=font,
                     fill=(int(color[0]), int(color[1]), int(color[2]), 255))
                 layer = cv2.cvtColor(np.array(img), cv2.COLOR_RGBA2BGRA)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 layer = None
         if len(self._cache) >= self._cache_size:
             self._cache.clear()
@@ -390,11 +511,37 @@ def _new_http_session():
     try:
         import requests
         return requests.Session()
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
 
 
-def call_llm(event, engine, llm_cfg, api_key, session=None):
+# 会话记忆：最近 6 轮（12 条消息）。模块级状态，调用方无需改动。
+_LLM_HISTORY = collections.deque(maxlen=12)
+
+# 跨会话上下文：由主程序在启动时挂上来，每次请求实时取摘要。
+_LLM_STATS = None
+
+
+def set_llm_stats(stats):
+    """把会话统计挂到 LLM 上，让它知道"今天已经做了多少"。"""
+    global _LLM_STATS
+    _LLM_STATS = stats
+
+
+SYSTEM_PROMPT = (
+    "你是用户的 AI 私人教练。根据动作事件给出不超过 40 字的鼓励或纠正建议，"
+    "语气自然、口语化，不要罗列要点，不要重复上一句。"
+)
+
+
+def event_to_line(event):
+    """把事件压成一行，供会话记忆使用（比完整 prompt 省 token）。"""
+    return "{}：第{}次，最低{}°，用时{:.1f}s".format(
+        event.get("exercise", "动作"), event.get("count", 0),
+        event.get("min_angle", 0.0), float(event.get("duration") or 0.0))
+
+
+def call_llm(event, engine, llm_cfg, api_key, session=None, stream=False):
     """调用 OpenAI 兼容的 chat/completions 接口。
 
     返回 ``(点评文本, 是否真正调通了 LLM)``：
@@ -404,12 +551,27 @@ def call_llm(event, engine, llm_cfg, api_key, session=None):
         return engine.rule_based_feedback(event), True   # 规则模式，冷却照常生效
 
     prompt = engine.build_prompt(event)
+    # 会话记忆：带上最近几轮的「事件 + 点评」，让教练能说"刚才那次比这次深"，
+    # 而不是每句都从零开始（路线 D53 的要求）。maxlen 控制上下文长度与成本。
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    # 跨会话上下文：让教练知道今天累计做了什么，能说"比昨天多"这种话。
+    if _LLM_STATS is not None:
+        try:
+            _today = _LLM_STATS.summary()
+        except Exception:
+            _today = ""
+        if _today:
+            messages.append({"role": "system", "content": _today})
+
+    messages.extend(list(_LLM_HISTORY))
+    messages.append({"role": "user", "content": prompt})
+
     try:
         import requests  # 延迟导入，避免无请求库时整个脚本 import 失败
         url = str(llm_cfg["base_url"]).rstrip("/") + "/chat/completions"
         payload = {
             "model": llm_cfg["model"],
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": messages,
             "temperature": float(llm_cfg.get("temperature", 0.7)),
             "max_tokens": int(llm_cfg.get("max_tokens", 60)),
         }
@@ -418,20 +580,68 @@ def call_llm(event, engine, llm_cfg, api_key, session=None):
             "Content-Type": "application/json",
         }
         timeout = float(llm_cfg.get("timeout_sec", 15))
-        if session is not None:
-            resp = session.post(url, headers=headers, json=payload, timeout=timeout)
+        poster = session.post if session is not None else requests.post
+
+        started = time.perf_counter()
+        if stream:
+            # 流式：SSE 逐块解析，边收边拼。首字延迟决定了"教练反应快不快"，
+            # 总耗时决定了冷却期会不会被撑满，两者都记下来便于调优。
+            payload["stream"] = True
+            resp = poster(url, headers=headers, json=payload, timeout=timeout, stream=True)
+            resp.raise_for_status()
+            first_at, chunks = None, []
+            for line in resp.iter_lines(decode_unicode=True):
+                if not line or not line.startswith("data:"):
+                    continue
+                chunk = line[5:].strip()
+                if chunk == "[DONE]":
+                    break
+                try:
+                    delta = json.loads(chunk)["choices"][0]["delta"].get("content") or ""
+                except Exception:
+                    continue
+                if delta and first_at is None:
+                    first_at = time.perf_counter()
+                chunks.append(delta)
+            text = "".join(chunks)
+            if first_at is not None:
+                print("[LLM] 首字 {:.2f}s，总计 {:.2f}s".format(
+                    first_at - started, time.perf_counter() - started))
         else:
-            resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
-        resp.raise_for_status()
-        data = resp.json()
-        text = (data["choices"][0]["message"].get("content") or "").strip()
+            resp = poster(url, headers=headers, json=payload, timeout=timeout)
+            resp.raise_for_status()
+            data = resp.json()
+            text = (data["choices"][0]["message"].get("content") or "").strip()
+
         text = " ".join(text.split())
         if not text:
             return engine.rule_based_feedback(event), False
-        return text[:40], True        # 硬截断，避免长句画出屏幕
-    except Exception as exc:  # noqa: BLE001 网络 / 解析异常统统兜底
+        text = text[:40]              # 硬截断，避免长句画出屏幕
+
+        # 记入会话记忆（只留简短版，控制 token）
+        _LLM_HISTORY.append({"role": "user", "content": event_to_line(event)})
+        _LLM_HISTORY.append({"role": "assistant", "content": text})
+        return text, True
+    except Exception as exc:
         print("[LLM] 调用失败（{}），使用规则点评。".format(exc))
         return engine.rule_based_feedback(event), False
+
+
+def event_is_stale(event, now, stale_sec=2.5):
+    """事件是否已过期（压队列太久，别再放马后炮）。
+
+    视频文件模式下引擎时钟被换成「视频时间」（秒），事件里的 ts 不是 Unix 时间戳，
+    拿它和 time.time() 相减会得到几十亿秒，把每条事件都判成过期、点评全被丢掉。所以：
+    * 优先用主循环写入的 wall_ts（墙上时间）；
+    * 只有 ts 且它看起来像 Unix 时间戳时才用它判断；
+    * 视频时间基准的 ts 判断不了新旧，按「不过期」处理。
+    """
+    ts = float(event.get("wall_ts") or 0.0)
+    if not ts:
+        ts = float(event.get("ts") or 0.0)
+        if ts < 1e9:            # 1970 年以来的秒数远大于 1e9；更小的只可能是视频时间
+            return False
+    return (now - ts) > stale_sec
 
 
 def llm_worker(event_q, feedback_q, engines, llm_cfg, api_key, cooldown, stop_event,
@@ -465,10 +675,11 @@ def llm_worker(event_q, feedback_q, engines, llm_cfg, api_key, cooldown, stop_ev
         last_ts = last_feedback_ts.get(engine.name, 0.0)
         if now - last_ts < cooldown:               # 该动作冷却中，跳过这次事件
             continue
-        if now - float(event.get("ts") or now) > stale_sec:
+        if event_is_stale(event, now, stale_sec):
             continue                               # 事件已过期，别再放马后炮
 
-        text, ok = call_llm(event, engine, llm_cfg, api_key, session)
+        text, ok = call_llm(event, engine, llm_cfg, api_key, session,
+                             stream=bool(llm_cfg.get("stream", False)))
         if text:
             feedback_q.put({"text": text, "ts": time.time()})
             if event.get("type") == "warning":
@@ -521,10 +732,10 @@ def _enable_dpi_awareness():
     import ctypes
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)   # PER_MONITOR_AWARE_V2（Win8.1+）
-    except Exception:  # noqa: BLE001
+    except Exception:
         try:
             ctypes.windll.user32.SetProcessDPIAware()     # 更老系统的兜底
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
 
@@ -534,7 +745,7 @@ def main(argv=None):
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding="utf-8")
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     args = build_parser().parse_args(argv)
@@ -565,22 +776,36 @@ def main(argv=None):
     voice_cfg = cfg.get("voice") or {}
 
     if args.test_voice:
+        backend = str(voice_cfg.get("backend", "auto"))
+        if backend.lower() == "none":
+            print("语音已被配置禁用（config.yaml 里 voice.backend = none），没有可测的内容。")
+            return 3
         tester = VoiceEngine(
             enabled=True,
-            backend=str(voice_cfg.get("backend", "auto")),
+            backend=backend,
             voice_name=str(voice_cfg.get("voice", "")),
             rate=int(voice_cfg.get("rate", 165)),
             volume=float(voice_cfg.get("volume", 1.0)),
         )
-        time.sleep(0.8)                     # 等后台线程把 SAPI 初始化完
+        # 等后台线程初始化（成功或失败都会置位），别还没起来就宣布“测试结束”。
+        deadline = time.time() + 5.0
+        while tester.enabled and not tester.available and time.time() < deadline:
+            time.sleep(0.1)
+        if not tester.available:
+            print("语音不可用：{}".format(
+                tester.error or "SAPI 初始化失败，请检查默认音频输出设备。"))
+            tester.close()
+            return 3
+        print("使用音色：{}".format(tester.resolved_voice or "系统默认"))
         tester.say_feedback("语音测试：第十二次，很好，保持背部挺直。")
         time.sleep(4.0)
-        tester.close()
+        tester.close(timeout=8.0)          # 等这句念完，别把句尾截掉
         print("语音测试结束。没听到声音的话，检查系统音量 / 默认输出设备。")
         return 0
 
     # 1. 加载姿态估计模型
     model = YOLO(model_path)
+    cpu_fallback = False        # 显存不足降级到 CPU 后置为 True
 
     # 2. 打开输入源（摄像头或视频文件）
     try:
@@ -593,15 +818,50 @@ def main(argv=None):
     #    "auto" 时读 config.yaml 的 active_exercises）
     active = resolve_active_exercises(cfg, action_mode)
     engines = [create_engine(name, cfg) for name in active]
+
+    # 完整人形门槛按"动作实际需要的关节点数"来定：
+    # 弯举只需要肩/肘/腕 6 个点，没必要逼着人把脚也放进画面；
+    # 深蹲仍保留较高门槛（全身构图对深度更准）。
+    ex_cfgs = cfg.get("exercises") or {}
+    for name in active:
+        own = (ex_cfgs.get(name) or {}).get("min_kp")
+        if own:
+            pose_min_kp = min(pose_min_kp, int(own))
+
+    # 多人时锁定同一个人（IoU + 迟滞）；关掉就退回"每帧挑框最大的那个"
+    selector = None
+    if bool(runtime.get("person_lock", True)):
+        selector = PersonSelector(
+            iou_thresh=float(runtime.get("person_iou", 0.25)),
+            lost_frames=int(runtime.get("person_lost_frames", 12)),
+            switch_frames=int(runtime.get("person_switch_frames", 6)),
+        )
     engine_by_name = {eng.name: eng for eng in engines}
+    # 视频文件模式默认静音：文件跑得比实时快，播报会变成一路连读；
+    # 要看播报请显式加 --voice。摄像头（实时）仍按 config.yaml 的开关。
+    if args.voice is None:
+        voice_enabled = bool(voice_cfg.get("enabled", True)) and bool(getattr(source, "is_live", True))
+        if bool(voice_cfg.get("enabled", True)) and not voice_enabled:
+            print("提示：视频文件模式默认静音，需要语音播报请加 --voice。")
+    else:
+        voice_enabled = bool(args.voice)
     voice = VoiceEngine(
-        enabled=(bool(voice_cfg.get("enabled", True)) if args.voice is None else args.voice),
+        enabled=voice_enabled,
         backend=str(voice_cfg.get("backend", "auto")),
         voice_name=str(voice_cfg.get("voice", "")),
         rate=int(voice_cfg.get("rate", 165)),
         volume=float(voice_cfg.get("volume", 1.0)),
         announce_reps=bool(voice_cfg.get("announce_reps", True)),
         announce_feedback=bool(voice_cfg.get("announce_feedback", True)),
+    )
+    # 启动时播一句确认音：能听到就说明音频通路正常，听不到再查设备/音量。
+    if bool(voice_cfg.get("greet", True)):
+        voice.say_feedback("语音播报已开启")
+    # 计数提示音：独立于 TTS，语音播报失败也能“滴”一声确认记上了。
+    beep = BeepPlayer(
+        enabled=voice_enabled and bool(voice_cfg.get("beep", True)),
+        freq=int(voice_cfg.get("beep_freq", 880)),
+        ms=int(voice_cfg.get("beep_ms", 180)),
     )
     recorder = CsvRecorder(csv_path)
 
@@ -634,9 +894,41 @@ def main(argv=None):
     src_desc = source_spec
     if getattr(source, "is_live", False):
         src_desc = "{}（采集 {}x{}）".format(source_spec, getattr(source, "width", "?"), getattr(source, "height", "?"))
+    # ---- 日志落盘 + 会话统计（D58）----
+    print("[日志] {}".format(enable_file_log(os.path.join(ROOT_DIR, "logs"))))
+    stats = SessionStats(os.path.join(ROOT_DIR, "stats", "daily.csv"))
+    print("[统计] {}".format(stats.summary()))
+    set_llm_stats(stats)          # 让 LLM 拿到跨会话上下文
+
     print("开始运行：动作={}，源={}，imgsz={}，LLM 冷却 {:.0f}s，窗口={}。".format(
         " / ".join(eng.display_name for eng in engines), src_desc, imgsz or "原始", cooldown,
         "开" if show else "关"))
+    fit_window = False
+    fit_video = False
+    disp_scale = 1.0
+    if show:
+        # 窗口策略按输入源区分：
+        #   * 摄像头：固定一个大窗口（默认 1280x720，可用 display_width/height 改），
+        #     目的是方便检查全身构图；窗口仍可拖拽、可最大化。
+        #   * 视频文件：按视频原始分辨率显示（WINDOW_AUTOSIZE 不缩放）。
+        # 注意：窗口大小只影响"你看得清不清"，不影响检测 —— 检测用的是采集帧。
+        live_src = bool(getattr(source, "is_live", False))
+        screen_w, screen_h = screen_workarea()
+        disp_w = int(runtime.get("display_width", 0) or 1280)
+        disp_h = int(runtime.get("display_height", 0) or 720)
+        max_h = max(240, screen_h - 120)
+        if disp_h > max_h:                      # 屏幕放不下就压到屏幕内，别让窗口跑到屏幕外
+            print("[窗口] display_height {} 超过屏幕，已降到 {}".format(disp_h, max_h))
+            disp_h = max_h
+        if live_src:
+            cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(WINDOW_NAME, disp_w, disp_h)
+            fit_window = True          # 首帧到了再按画面长宽比校正一次
+            print("[窗口] 摄像头模式：固定高度 {}px（可拖拽放大）".format(disp_h))
+        else:
+            cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_AUTOSIZE)
+            fit_video = True           # 首帧到了判断是否需要等比缩小
+            print("[窗口] 视频模式：按原始分辨率显示（超出屏幕时自动等比缩小）")
     if not api_key:
         print("提示：未设置 LLM_API_KEY，将使用内置规则点评。")
 
@@ -653,6 +945,30 @@ def main(argv=None):
             if flip:
                 frame = cv2.flip(frame, 1)
 
+            if show and fit_window:
+                # WINDOW_NORMAL 会把画面拉伸到窗口大小：这里按"首帧长宽比"重算宽度，
+                # 保证人看起来不变形（换 4:3 采集也不会被压扁）；同时不超出屏幕。
+                fit_window = False
+                fh_, fw_ = frame.shape[:2]
+                target_w = int(round(disp_h * fw_ / max(1, fh_)))
+                max_w = max(320, screen_w - 60)
+                if target_w > max_w:
+                    target_w = max_w
+                    disp_h = int(round(target_w * fh_ / max(1, fw_)))
+                cv2.resizeWindow(WINDOW_NAME, max(320, target_w), disp_h)
+                print("[窗口] 已按画面比例校正为 {}x{}".format(max(320, target_w), disp_h))
+
+            if show and fit_video:
+                # 视频按原始分辨率显示；但竖屏/4K 素材可能比屏幕还高，
+                # 这种情况等比缩小到屏幕内（只缩"显示帧"，录像和 CSV 仍是原分辨率）。
+                fit_video = False
+                fh_, fw_ = frame.shape[:2]
+                disp_scale = fit_scale(fw_, fh_)
+                if disp_scale < 0.999:
+                    print("[窗口] 视频 {}x{} 超出屏幕，等比缩小到 {:.0%}（{}x{}）".format(
+                        fw_, fh_, disp_scale,
+                        int(fw_ * disp_scale), int(fh_ * disp_scale)))
+
             # 视频文件用「视频时间」而不是墙上时间：文件是能跑多快跑多快的，
             # 用墙上时钟会把 1 秒的动作压成 0.6 秒，min_rep_sec / 时长统计全失真。
             if not getattr(source, "is_live", True):
@@ -668,13 +984,34 @@ def main(argv=None):
             if device:
                 predict_kwargs["device"] = device
             t0 = time.perf_counter()
-            results = model.predict(frame, **predict_kwargs)
+            try:
+                results = model.predict(frame, **predict_kwargs)
+            except RuntimeError as _oom:
+                # 显存不足：清缓存后切 CPU 再试一次，别让整个程序崩掉
+                if "out of memory" not in str(_oom).lower() or cpu_fallback:
+                    raise
+                print("[降级] 显存不足（{}），切换到 CPU 推理".format(_oom))
+                try:
+                    import torch
+                    torch.cuda.empty_cache()
+                except Exception:  # noqa: BLE001 没有 CUDA 或清理失败都不影响后续
+                    pass
+                model = YOLO(model_path).to("cpu")
+                predict_kwargs.pop("device", None)
+                cpu_fallback = True
+                results = model.predict(frame, **predict_kwargs)
             infer_total += time.perf_counter() - t0
             frame_count += 1
 
             result = results[0]
-            keypoints, _box_area, person_count, pose_valid = pick_person(
-                result, person_conf, kp_conf=pose_kp_conf, min_kp=pose_min_kp)
+            keypoints, _box_area, person_count, pose_valid, person_switched = pick_person_tracked(
+                result, selector, person_conf, kp_conf=pose_kp_conf, min_kp=pose_min_kp)
+            if person_switched and person_count > 1:
+                # 只有画面里真有多个人时，"切换目标"才意味着换了个人，才需要作废。
+                # 单人场景下的 switched 多半只是遮挡后重新捕获到同一个人，
+                # 此时作废会把正在做的一次动作凭空抹掉（实测弯举少 1 次）。
+                for eng in engines:
+                    eng.abort_rep()
             if not pose_valid and time.time() - invalid_warn_ts > 5.0:
                 invalid_warn_ts = time.time()
                 print("[Warn] 未检测到完整人形（高置信关键点 < {} 个），已暂停计数；"
@@ -690,16 +1027,25 @@ def main(argv=None):
                 # 清掉人离开前残留的动作窗口。
                 _side, _angle, events = eng.update(keypoints if pose_valid else None)
                 for event in events:
+                    # 视频模式下 event["ts"] 是视频时间（秒）；另存墙上时间给点评线程判新旧。
+                    event["wall_ts"] = time.time()
                     event_queue.put(event)
                     recorder.write(event)
+                    if event.get("type") != "warning":
+                        stats.add(event)
                     if event.get("type") == "warning":
                         print("[Warn] {} 动作不标准（{}），未计数。".format(
                             event["exercise"], event.get("reason")))
                     else:
-                        print("[Event] 第{}次 {} side={} min_angle={:.1f}° 用时{:.2f}s".format(
+                        beep_ok = beep.play()
+                        print("[Event] 第{}次 {} side={} min_angle={:.1f}° 用时{:.2f}s 提示音={}".format(
                             event["count"], event["exercise"], event["side"],
-                            event["min_angle"], event.get("duration") or 0.0))
-                        voice.say_rep("第{}次".format(event["count"]))
+                            event["min_angle"], event.get("duration") or 0.0,
+                            "ok" if beep_ok else "off/fail"))
+                        if len(engines) > 1:
+                            voice.say_rep("{} 第{}次".format(eng.display_name, event["count"]))
+                        else:
+                            voice.say_rep("第{}次".format(event["count"]))
                 # 画骨架：每个引擎只画自己的关节，互不干扰
                 if pose_valid:
                     frame = eng.draw_skeleton(frame, keypoints)
@@ -732,8 +1078,9 @@ def main(argv=None):
                             (frame.shape[1] - 260, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                             (0, 165, 255), 1)
             if not pose_valid:
-                frame = draw_cn_text(frame, "未检测到完整人形，已暂停计数",
-                                     org=(20, frame.shape[0] - 40), size=26,
+                hint = missing_part_hint(keypoints)
+                text = "未检测到完整人形，已暂停计数" + ("｜" + hint if hint else "")
+                frame = draw_cn_text(frame, text, org=(20, frame.shape[0] - 40), size=26,
                                      color=(0, 165, 255))
             y = 60
             for eng in engines:
@@ -762,9 +1109,23 @@ def main(argv=None):
                     current_feedback = None
 
             if show:
-                cv2.imshow("Pose Squat Counter", frame)
+                if disp_scale < 0.999:
+                    cv2.imshow(WINDOW_NAME, cv2.resize(
+                        frame, None, fx=disp_scale, fy=disp_scale,
+                        interpolation=cv2.INTER_AREA))
+                else:
+                    cv2.imshow(WINDOW_NAME, frame)
                 key = cv2.waitKey(1) & 0xFF
-                if key == ord("q"):
+                if key == ord("s"):
+                    _snap_dir = os.path.join(ROOT_DIR, "snapshots")
+                    os.makedirs(_snap_dir, exist_ok=True)
+                    _snap = os.path.join(_snap_dir, time.strftime("snap_%Y%m%d_%H%M%S.jpg"))
+                    cv2.imwrite(_snap, frame)
+                    print("[截图] {}".format(_snap))
+                elif key == ord("m"):
+                    voice.enabled = not bool(getattr(voice, "enabled", True))
+                    print("[声音] {}".format("开" if voice.enabled else "关（静音）"))
+                elif key == ord("q"):
                     break
                 if key == ord("r"):
                     for eng in engines:
@@ -783,7 +1144,7 @@ def main(argv=None):
                 break
     except KeyboardInterrupt:
         print("收到 Ctrl+C，退出。")
-    except Exception as exc:  # noqa: BLE001 把异常留到收尾后再抛，保证资源释放
+    except Exception as exc:
         fatal = exc
     finally:
         # 收尾：通知线程退出，释放资源
@@ -798,6 +1159,12 @@ def main(argv=None):
 
     elapsed = time.time() - started_at
     counts = "，".join("{} {} 次".format(eng.display_name, eng.count) for eng in engines)
+    try:
+        stats.flush()
+        print("[统计] 已写入 {}（{}）".format(stats.path, stats.summary()))
+    except Exception as _stats_exc:
+        print("[统计] 写入失败：{}".format(_stats_exc))
+
     print("结束：处理 {} 帧，用时 {:.1f}s，平均 {:.1f} FPS（推理 {:.0f} ms/帧）；{}".format(
         frame_count, elapsed, frame_count / max(1e-6, elapsed),
         1000.0 * infer_total / max(1, frame_count), counts))
