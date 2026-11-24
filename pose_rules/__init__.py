@@ -14,11 +14,10 @@
 主程序只需 create_engine("<name>", config) 一行，不关心具体动作。
 """
 
-from .base import BaseRuleEngine, NotifyRuleEngine, SIDE_CN, angle, get_point, joint_angle
-from .registry import REGISTRY, available, create_engine, register
-
 # 导入即注册（放最后，避免循环导入）
-from . import curl, hand_raise, squat, stand  # noqa: E402,F401
+from . import curl, hand_raise, squat, stand  # noqa: F401
+from .base import SIDE_CN, BaseRuleEngine, NotifyRuleEngine, angle, get_point, joint_angle
+from .registry import REGISTRY, available, create_engine, register
 
 __all__ = [
     "BaseRuleEngine",
@@ -32,3 +31,6 @@ __all__ = [
     "create_engine",
     "register",
 ]
+from .high_knee import HighKneeRuleEngine  # noqa: F401
+from .jumping_jack import JumpingJackRuleEngine  # noqa: F401
+from .shallow_squat import ShallowSquatRuleEngine  # noqa: F401
