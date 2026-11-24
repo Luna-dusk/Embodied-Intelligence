@@ -214,3 +214,14 @@ fuzz-models/
 
 # 本项目的依赖清单要跟着仓库走
 !requirements.txt
+
+# local eval artifacts and patch backups
+.eval/
+.patch_backup_*/
+
+# 本项目运行时产物
+logs/
+stats/
+snapshots/
+datasets/
+*.patch_backup*
