@@ -46,10 +46,17 @@ def create_engine(name, config=None):
     }
     # 可选参数（防作弊 / 左右对称 / 自适应阈值 / 状态提醒冷却）按需透传：
     # 只有「引擎签名支持」且「config.yaml 里写了」才传，其余走引擎默认值。
+    pose_cfg = cfg.get("pose") or {}
     for key in ("dedup_sec", "min_rep_sec", "symmetry_tol_deg",
                 "symmetry_enforce", "adaptive", "calibrate_sec", "down_ratio",
                 "up_margin_deg", "rep_timeout_sec", "calib_min_angle",
-                "calib_min_samples"):
-        if key in params and key in ex_cfg:
+                "calib_min_samples", "min_rep_frames",
+                "angle_median_window_sec", "angle_spike_deg", "depth_median_window",
+                "depth_calib_a", "depth_calib_b", "recover_rise_deg"):
+        if key not in params:
+            continue
+        if key in ex_cfg:                 # 动作级配置优先
             kwargs[key] = ex_cfg[key]
+        elif key in pose_cfg:             # 其次是 pose 通用段（抗噪参数属于这一类）
+            kwargs[key] = pose_cfg[key]
     return cls(**kwargs)

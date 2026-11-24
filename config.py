@@ -39,11 +39,18 @@ _ENV_OVERRIDES = {
 # 内置兜底默认值：config.yaml 缺失或字段没写时用它，保证脚本永远能跑起来。
 _DEFAULTS = {
     "model": {"path": "yolov8n-pose.pt"},
-    "pose": {"conf_thres": 0.5, "min_kp": 8},
+    "pose": {
+        "conf_thres": 0.5, "min_kp": 8,
+        # 抗噪：实时角度离群抑制（Hampel）+ 本次动作深度的零相位中值
+        "angle_median_window_sec": 0.12, "angle_spike_deg": 25.0,
+        "depth_median_window": 3,
+        # 深度两点标定：true = a*measured + b（默认 1/0 = 不标定）
+        "depth_calib_a": 1.0, "depth_calib_b": 0.0,
+    },
     # 运行时：取流与推理（命令行参数优先，其次这里，最后是内置默认）
     "runtime": {
         "source": "0",      # "0"/"1" 摄像头索引，或视频文件路径（调试/复盘用）
-        "imgsz": 416,       # 推理输入尺寸；0 = 用原始分辨率
+        "imgsz": 640,       # 推理输入尺寸；0 = 用原始分辨率
         "flip": False,      # 镜像画面
         "device": None,     # "0" / "cpu" / None(自动)
         "csv": "",          # 每次动作落 CSV 的路径（留空则关闭）
@@ -51,7 +58,14 @@ _DEFAULTS = {
         "camera_width": 960,     # 摄像头采集宽度（本机支持 640x480/960x540/1280x720）
         "camera_height": 540,    # 摄像头采集高度
         "camera_fourcc": "MJPG", # 采集格式；MJPG 画质更稳，空字符串=不指定
-        "person_conf": 0.5,      # 判定“画面里有几个人”的检测框置信度阈值
+        "person_conf": 0.35,      # 判定“画面里有几个人”的检测框置信度阈值
+        "display_width": 1280,   # 显示窗口初始大小（只影响观感，不影响检测）
+        "display_height": 720,
+        # 多人时锁同一人：按上一帧框的 IoU 关联，失配先沉默、确认丢失才换人
+        "person_lock": True,
+        "person_iou": 0.25,
+        "person_lost_frames": 5,
+        "person_switch_frames": 6,
     },
     "active_exercises": ["squat", "curl", "stand", "hand_raise"],
     "exercises": {
@@ -61,8 +75,10 @@ _DEFAULTS = {
             "up_margin_deg": 10,
             "min_rep_sec": 0.5, "symmetry_tol_deg": 20, "symmetry_enforce": True,
             "rep_timeout_sec": 15, "calib_min_angle": 140,
+            "min_rep_frames": 6,     # 本次深蹲至少看到 6 个有效帧（低帧率防误计）
         },
-        "curl": {"down_angle": 50, "up_angle": 150},
+        "curl": {"down_angle": 60, "up_angle": 150, "min_kp": 6,
+                 "recover_rise_deg": 80},
         "stand": {"up_angle": 160, "dedup_sec": 5},
         "hand_raise": {"dedup_sec": 5},
     },

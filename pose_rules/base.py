@@ -38,6 +38,7 @@
 
 import collections
 import math
+import statistics
 import time
 
 import cv2
@@ -59,11 +60,15 @@ SKIP_NOT_DEEP_ENOUGH = "not_deep_enough"     # 回到站立，但从未蹲到位
 SKIP_TIMEOUT = "timeout"                     # 停在半路太久 / 人离开画面
 SKIP_TOO_FAST = "too_fast"                   # 一次动作太快，疑似抖动刷分
 SKIP_ASYMMETRIC = "asymmetric"               # 左右腿角度差过大，判定不标准
+SKIP_FEW_FRAMES = "few_frames"               # 有效帧数不足（低帧率下的跳变常栽在这）
+SKIP_SWITCHED = "switched"                   # 跟踪目标切换，本次作废
 SKIP_REASON_CN = {
     SKIP_NOT_DEEP_ENOUGH: "未到最低点",
     SKIP_TIMEOUT: "超时作废",
     SKIP_TOO_FAST: "太快未计数",
     SKIP_ASYMMETRIC: "左右不均衡未计数",
+    SKIP_FEW_FRAMES: "有效帧不足未计数",
+    SKIP_SWITCHED: "目标切换未计数",
 }
 
 
@@ -156,6 +161,10 @@ class BaseRuleEngine:
                  min_rep_sec=0.0, symmetry_tol_deg=20.0, symmetry_enforce=False,
                  adaptive=False, calibrate_sec=3.0, down_ratio=0.6,
                  up_margin_deg=10.0, rep_timeout_sec=15.0, calib_min_angle=140.0, calib_min_samples=3,
+                 angle_median_window_sec=0.0, angle_spike_deg=25.0,
+                 depth_median_window=0, min_rep_frames=0,
+                 depth_calib_a=1.0, depth_calib_b=0.0,
+                 recover_rise_deg=0.0,
                  time_fn=None):
         self.down_angle = float(self.default_down_angle if down_angle is None else down_angle)
         self.up_angle = float(self.default_up_angle if up_angle is None else up_angle)
@@ -182,6 +191,30 @@ class BaseRuleEngine:
         # （实测跑视频时曾锁成 UP=151°，而真实站姿约 170°）。
         self.calib_min_angle = float(calib_min_angle)
         self.calib_min_samples = int(calib_min_samples)
+        # 抗噪（默认关闭，由 config.yaml 的 pose 段打开）：
+        #   angle_median_window_sec + angle_spike_deg —— 实时角度的"离群值"抑制（Hampel）：
+        #       只把偏离窗口内中值超过 angle_spike_deg 的样本顶替掉。不做整段平滑，
+        #       因为本引擎靠"角度穿越阈值"计数，平滑会让穿越时刻滞后、快速动作漏计。
+        #   depth_median_window —— 本次动作深度改用"零相位"中值（跑完回看前后帧），
+        #       避免 min() 被噪声系统性带偏（浅蹲会被读成标准）。
+        self.angle_median_window_sec = float(angle_median_window_sec)
+        self.angle_spike_deg = float(angle_spike_deg)
+        self.depth_median_window = int(depth_median_window)
+        # 帧数门槛：低帧率下一次 3 帧跳变也能凑够 min_rep_sec（5fps × 3 帧 = 0.6s），
+        # 只按时间判拦不住，必须同时要求"确实看到足够多帧"。0 = 关闭。
+        self.min_rep_frames = int(min_rep_frames)
+        # 深度两点标定：单目 2D 的膝角会因透视系统性偏差，且随分辨率漂移。
+        # 用"站立=180°、椅子坐姿=90°"两个物理锚点拟合 true = a*measured + b，
+        # 只作用于**上报的深度**（事件/CSV/LLM），不参与 UP/DOWN 阈值与计数。
+        self.depth_calib_a = float(depth_calib_a)
+        self.depth_calib_b = float(depth_calib_b)
+        # 复位判据（可选）：除了"升回 up_angle"，从本次最低点回升超过该角度也算复位。
+        # 弯举这类动作的"手臂伸直位"会在 150~178 之间浮动，用固定的 up_angle 卡，
+        # 差几度没够到就会把连续两次合并成一次。0 = 关闭（保持原有行为）。
+        self.recover_rise_deg = float(recover_rise_deg)
+        self._angle_win = {}
+        self._raw_angles = {}
+        self._rep_samples = {}
         self._time = time_fn or time.time
 
         self.state = self.state_rest
@@ -217,6 +250,7 @@ class BaseRuleEngine:
         return self.count
 
     def restart_calibration(self):
+        self.reset_filters()
         """重新开始自适应校准（运行中按 c 重标用）。非自适应动作返回 False。"""
         if not self.adaptive:
             return False
@@ -295,27 +329,42 @@ class BaseRuleEngine:
                 cur = self.min_angle_this_rep.get(name)
                 if cur is None or value < cur:
                     self.min_angle_this_rep[name] = value
+                # 原始角（未滤波）留档：动作结束时用整轮样本做零相位中值。
+                # 直接用逐帧 min 会被噪声带深，用滤波后的值又会因滞后读浅。
+                raw = self._raw_angles.get(name)
+                if raw is not None:
+                    self._rep_samples.setdefault(name, []).append(raw)
             # 有效侧票数仍按「当前主导侧」累计，用于挑出本动作的主导侧
             self.rep_side_votes[side] = self.rep_side_votes.get(side, 0) + 1
 
         # 状态机：到位 / 还原
+        # 还原的判据有两种：升回 up_angle（绝对），或从本次最低点回升够多（相对）。
+        recovered = (ang > self.up_angle
+                     or (self.state == self.state_active and self._recovered(ang)))
         if ang < self.down_angle:
             if self.state != self.state_active:
                 self._down_start_ts = now          # 刚进入“到位”，记录到底时刻
             self.state = self.state_active
-        elif ang > self.up_angle:
+        elif recovered:
             # _in_rep 是必需的：超时作废后即使状态仍停在“到位”，也不能凭残留数据计数
             if self.state == self.state_active and self._in_rep:
+                self._refine_depth()        # 深度从"逐帧 min"换成整轮采样的零相位中值
                 rep_side, min_ang = self._pick_rep_side()
                 duration, _descend, _ascend = self._rep_times(now)
                 # 防作弊：一次完整动作太快 -> 疑似抖动刷分
                 too_fast = duration is not None and duration < self.min_rep_sec
+                few_frames = (self.min_rep_frames > 0
+                              and sum(self.rep_side_votes.values()) < self.min_rep_frames)
                 # 左右对称性：最深那一刻的左右差超容差 -> 动作不标准
                 asymmetric = (self._asym_at_deepest is not None
                               and self._asym_at_deepest > self.symmetry_tol_deg)
                 if too_fast:
                     self.last_skip_reason = SKIP_TOO_FAST
                     events.append(self._make_warning("too_fast", rep_side, min_ang,
+                                                     duration=duration, now=now))
+                elif few_frames:
+                    self.last_skip_reason = SKIP_FEW_FRAMES
+                    events.append(self._make_warning(SKIP_FEW_FRAMES, rep_side, min_ang,
                                                      duration=duration, now=now))
                 elif asymmetric and self.symmetry_enforce:
                     self.last_skip_reason = SKIP_ASYMMETRIC
@@ -342,11 +391,92 @@ class BaseRuleEngine:
         """
         out = {}
         low, high = self.plausible_angle_range
+        now = self._time()
         for name, a_i, b_i, c_i in self.joints:
             ang, conf = joint_angle(keypoints, a_i, b_i, c_i, self.conf_thres)
-            if ang is not None and low <= ang <= high:
-                out[name] = (ang, conf)
+            if ang is None or not (low <= ang <= high):
+                continue
+            # 原始角单独留档：深度统计要用未滤波的样本
+            self._raw_angles[name] = ang
+            out[name] = (self._smooth_angle(name, ang, now), conf)
         return out
+
+    def _smooth_angle(self, name, ang, now):
+        """单帧跳变抑制（Hampel 中值滤波）：只替换离群样本，不做整段平滑。
+
+        为什么不平滑：本引擎靠"角度穿越阈值"计数，平滑会让穿越时刻滞后，
+        快速动作可能因此漏计。所以只有当新样本偏离窗口内中值超过
+        ``angle_spike_deg`` 时才认定为跳变、用中值顶替。
+        """
+        win = self.angle_median_window_sec
+        if win <= 0:
+            return ang
+        buf = self._angle_win.setdefault(name, collections.deque(maxlen=32))
+        cutoff = now - win
+        while buf and buf[0][0] < cutoff:
+            buf.popleft()
+        raw = ang
+        if len(buf) >= 3:
+            med = statistics.median([v for _, v in buf])
+            if abs(raw - med) > self.angle_spike_deg:
+                ang = med            # 只替换"输出"，原始样本照旧入窗
+        # 必须把**原始值**写回窗口：若写回被替换后的值，一旦出现一步超过阈值的真实
+        # 动作，中值就再也推不上去（正反馈锁死），上升沿卡在 UP 以下，连续几次深蹲
+        # 会被合并成一次（实测 72 次 → 13 次，就是踩了这个坑）。
+        buf.append((now, raw))
+        return ang
+
+    def _robust_min(self, samples):
+        """零相位中值后再取最小：既不被单帧跳变拉低，也不因窗口滞后抬高。
+
+        直接对整轮取 min 会被噪声系统性拉向"更深"（每抖一下都算数），
+        这正是浅蹲被评成"标准"的原因；中心中值对平滑曲线没有相位偏移。
+        """
+        k = self.depth_median_window
+        if k < 3 or len(samples) < k:
+            return float(min(samples))
+        half = k // 2
+        n = len(samples)
+        smoothed = []
+        for i in range(n):
+            lo = max(0, i - half)
+            hi = min(n, i + half + 1)
+            smoothed.append(statistics.median(samples[lo:hi]))
+        return float(min(smoothed))
+
+    def _recovered(self, ang):
+        """相对复位判据：从本次最低点回升超过 recover_rise_deg 就算回到伸直位。
+
+        关闭（0）时恒为 False，行为与改动前一致。
+        """
+        if self.recover_rise_deg <= 0 or self._deepest_angle is None:
+            return False
+        return ang >= self._deepest_angle + self.recover_rise_deg
+
+    def _refine_depth(self):
+        """用整轮原始采样重算各侧最低角（计数前调用）。"""
+        for name, samples in self._rep_samples.items():
+            if samples:
+                self.min_angle_this_rep[name] = self._robust_min(samples)
+
+    def _true_angle(self, ang):
+        """把 2D 测到的膝角映射成标定后的真实角度；None 透传（保持 180 的兜底语义）。"""
+        if ang is None:
+            return None
+        return round(self.depth_calib_a * float(ang) + self.depth_calib_b, 1)
+
+    def reset_filters(self):
+        """清空角度滤波窗（换人 / 重新校准时调用，别拿别人的历史做中值）。"""
+        self._angle_win.clear()
+        self._raw_angles.clear()
+        self._rep_samples.clear()
+
+    def abort_rep(self, reason=""):
+        """主动作废进行中的这次动作（跟踪目标切换时调用）。"""
+        if not self._in_rep:
+            return
+        self.last_skip_reason = reason or SKIP_SWITCHED
+        self._reset_rep()
 
     def _collect_calibration(self, angles):
         """自适应阈值校准：累计站立角样本，到时算 up/down 阈值。
@@ -458,11 +588,11 @@ class BaseRuleEngine:
             "type": "rep",
             "count": self.count,
             "side": side,
-            "min_angle": float(min_ang) if min_ang is not None else 180.0,
+            "min_angle": self._true_angle(min_ang),
             "target_angle": float(self.down_angle),
             "ts": now,
-            "left_min": self.min_angle_this_rep.get("left"),
-            "right_min": self.min_angle_this_rep.get("right"),
+            "left_min": self._true_angle(self.min_angle_this_rep.get("left")),
+            "right_min": self._true_angle(self.min_angle_this_rep.get("right")),
             "asymmetry": float(self._asym_at_deepest) if self._asym_at_deepest is not None else None,
             "trend": tuple(self.recent_mins),
         }
@@ -473,7 +603,7 @@ class BaseRuleEngine:
         if ascend is not None:
             event["ascend_sec"] = float(ascend)
         if min_ang is not None:
-            self.recent_mins.append(round(float(min_ang), 1))
+            self.recent_mins.append(round(self._true_angle(min_ang), 1))
         return event
 
     def _make_warning(self, reason, side, min_ang, duration=None, asymmetry=None, now=None):
@@ -488,7 +618,7 @@ class BaseRuleEngine:
             "reason": reason,          # "too_fast" / "asymmetric"
             "count": self.count,
             "side": side,
-            "min_angle": float(min_ang) if min_ang is not None else 180.0,
+            "min_angle": self._true_angle(min_ang),
             "target_angle": float(self.down_angle),
             "ts": now,
             "left_min": self.min_angle_this_rep.get("left"),
@@ -512,6 +642,7 @@ class BaseRuleEngine:
         self.last_skip_reason = None
 
     def _reset_rep(self):
+        self._rep_samples = {}
         self.min_angle_this_rep = {j[0]: None for j in self.joints}
         self.rep_side_votes = {j[0]: 0 for j in self.joints}
         self._deepest_angle = None

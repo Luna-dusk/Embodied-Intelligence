@@ -576,3 +576,131 @@ def test_active_side_is_sticky_across_confidence_swings():
     _set_leg_conf(kp, 0.99, 0.60)
     ang = engine.update(kp)[1]
     assert ang is not None and abs(ang - 175.0) < 2.0, ang
+
+
+# ====================== 批次 A 移植：中值滤波 / 帧数门槛 ======================
+def _legs(angle, conf=0.9):
+    """双腿同一角度的关键点。"""
+    kp = blank(conf)
+    set_legs(kp, angle)
+    return kp
+
+
+def _feed(engine, clock, angle, frames, fps=30.0):
+    out = []
+    for _ in range(frames):
+        clock.advance(1.0 / fps)
+        out.append(engine.update(_legs(angle)))
+    return out
+
+
+def test_single_frame_spike_does_not_deepen_depth():
+    """蹲到 110° 时插一帧 45°：深度读数应仍是 110°，状态机也不该被带跑。
+
+    轨迹按真实节奏（约 3°/帧 @30fps）构造 —— 每帧 15° 的"起身"本身就不是人能做出来的。
+    """
+    clock = FakeClock()
+    engine = SquatRuleEngine(down_angle=120, up_angle=160, min_rep_sec=0.0,
+                             angle_median_window_sec=0.12, angle_spike_deg=25,
+                             depth_median_window=3, time_fn=clock)
+    _feed(engine, clock, 170, 10)
+    for a in np.linspace(170, 110, 20):
+        _feed(engine, clock, float(a), 1)
+    _feed(engine, clock, 110, 6)
+    _feed(engine, clock, 45, 1)          # 单帧跳变
+    _feed(engine, clock, 110, 6)
+
+    events = []
+    for a in list(np.linspace(110, 170, 20)) + [170.0] * 4:
+        events += _feed(engine, clock, float(a), 1)[-1][2]
+
+    assert engine.count == 1, engine.count
+    rep = [e for e in events if e.get("type") == "rep"][0]
+    assert abs(rep["min_angle"] - 110.0) < 3.0, rep["min_angle"]
+
+
+def test_noise_does_not_inflate_depth():
+    """σ=6° 的抖动下，78° 深蹲的平均读数不应被读浅到 74° 以下。"""
+    rng = np.random.default_rng(7)
+    clock = FakeClock()
+    engine = SquatRuleEngine(down_angle=100, up_angle=165, min_rep_sec=0.0,
+                             angle_median_window_sec=0.12, angle_spike_deg=25,
+                             depth_median_window=3, time_fn=clock)
+    kp = blank(0.9)
+    readings = []
+
+    def push(angle):
+        clock.advance(1.0 / 30)
+        set_legs(kp, float(angle + rng.normal(0.0, 6.0)))
+        for event in engine.update(kp)[2]:
+            if event.get("type") == "rep":
+                readings.append(event["min_angle"])
+
+    for _ in range(3):
+        _feed(engine, clock, 170, 10)
+        for angle in list(np.linspace(170, 78, 24)) + [78.0] * 6 + list(np.linspace(78, 170, 24)):
+            push(angle)
+        for _side, _ang, events in _feed(engine, clock, 170, 6):
+            readings += [e["min_angle"] for e in events if e.get("type") == "rep"]
+
+    assert engine.count == 3, engine.count
+    mean_read = float(np.mean(readings))
+    assert mean_read > 74.0, "噪声把深度读浅了：{:.1f}°".format(mean_read)
+
+
+def test_min_rep_frames_rejects_low_fps_spike():
+    """5fps 下 3 帧跳到 60°（0.6s）：能骗过 min_rep_sec，必须被帧数门槛拦下。"""
+    from pose_rules.base import SKIP_FEW_FRAMES
+
+    clock = FakeClock()
+    engine = SquatRuleEngine(down_angle=100, up_angle=160, min_rep_sec=0.5,
+                             min_rep_frames=6, time_fn=clock)
+    _feed(engine, clock, 170, 6, fps=5.0)
+    _feed(engine, clock, 60, 3, fps=5.0)
+    _feed(engine, clock, 170, 6, fps=5.0)
+
+    assert engine.count == 0, engine.count
+    assert engine.last_skip_reason == SKIP_FEW_FRAMES, engine.last_skip_reason
+
+
+def test_abort_rep_discards_open_window():
+    """跟踪目标切换时，进行中的那一次动作必须作废。"""
+    clock = FakeClock()
+    engine = SquatRuleEngine(down_angle=100, up_angle=160, min_rep_sec=0.0, time_fn=clock)
+    _feed(engine, clock, 170, 3)
+    _feed(engine, clock, 150, 3)                 # 开窗
+    assert engine._in_rep
+
+    engine.abort_rep()
+    assert not engine._in_rep
+    assert engine.count == 0
+
+
+# ====================== 深度两点标定 ======================
+def test_depth_calibration_maps_reported_angle():
+    """标定只改上报角度：measured 78° -> true 0.5*78+90 = 129°。"""
+    clock = FakeClock()
+    engine = SquatRuleEngine(down_angle=100, up_angle=160, min_rep_sec=0.0,
+                             depth_calib_a=0.5, depth_calib_b=90.0, time_fn=clock)
+    events = []
+
+    def feed_collect(angle, n=1):
+        for _side, _ang, evs in _feed(engine, clock, float(angle), n):
+            events.extend(e for e in evs if e.get("type") == "rep")
+
+    feed_collect(170, 6)
+    for a in list(np.linspace(170, 78, 20)) + [78.0] * 6 + list(np.linspace(78, 170, 20)):
+        feed_collect(a)
+    feed_collect(170, 6)
+
+    assert engine.count == 1, engine.count
+    assert events, "没有拿到计数事件"
+    assert abs(events[0]["min_angle"] - (0.5 * 78.0 + 90.0)) < 4.0, events[0]["min_angle"]
+
+
+def test_depth_calibration_identity_by_default():
+    """默认 a=1,b=0：上报角度与实测一致，老行为不变。"""
+    engine = SquatRuleEngine()
+    assert engine.depth_calib_a == 1.0 and engine.depth_calib_b == 0.0
+    assert engine._true_angle(78.4) == 78.4
+    assert engine._true_angle(None) is None
