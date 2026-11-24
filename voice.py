@@ -19,8 +19,79 @@
 """
 
 import collections
+import math
+import os
+import struct
+import tempfile
 import threading
 import time
+import wave
+
+
+def _ensure_beep_wav(freq, ms, volume):
+    """生成长度为 ms 的短促提示音（带 5ms 淡入淡出，避免爆音），返回 wav 路径。"""
+    path = os.path.join(tempfile.gettempdir(), "pose_squat_beep_{}_{}.wav".format(freq, ms))
+    if os.path.exists(path):
+        return path
+    rate = 22050
+    total = max(1, int(rate * ms / 1000.0))
+    fade = max(1, int(rate * 0.005))
+    frames = bytearray()
+    for i in range(total):
+        env = min(1.0, i / float(fade), (total - i) / float(fade))
+        sample = int(32767 * volume * env * math.sin(2 * math.pi * freq * i / rate))
+        frames += struct.pack("<h", sample)
+    tmp = path + ".tmp"
+    with wave.open(tmp, "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(rate)
+        f.writeframes(bytes(frames))
+    os.replace(tmp, path)
+    return path
+
+
+class BeepPlayer:
+    """计数提示音：短促“滴”一声。独立于 TTS，语音引擎挂了也能响。"""
+
+    def __init__(self, enabled=True, freq=880, ms=180, volume=0.95, log=print):
+        self.enabled = bool(enabled) and os.name == "nt"
+        self.freq = max(200, int(freq))
+        self.ms = max(20, int(ms))
+        self.volume = min(1.0, max(0.0, float(volume)))
+        self._log = log
+        self._path = None
+        if self.enabled:
+            try:
+                self._path = _ensure_beep_wav(self.freq, self.ms, self.volume)
+            except Exception as exc:  # noqa: BLE001 提示音失败不影响计数
+                self.enabled = False
+                self._log("[Beep] 提示音初始化失败：{}".format(exc))
+
+    def play(self):
+        """异步播放，不阻塞主循环；重复调用会重新开始（适合连续计数）。"""
+        if not self.enabled or not self._path:
+            return False
+        try:
+            import winsound
+            winsound.PlaySound(
+                self._path,
+                winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self._log("[Beep] 播放失败：{}".format(exc))
+            return False
+
+
+def _describe_error(exc):
+    """把 SAPI 的裸 COM 错误码翻译成用户看得懂的提示。"""
+    text = str(exc)
+    if "-2147200960" in text or "80045040" in text.upper():
+        return "SAPI 找不到可用的默认音色（0x80045040），请检查默认音频输出设备 / 语音包"
+    if "-2147200966" in text or "8004503A" in text.upper():
+        return "SAPI 找不到默认音频输出设备（0x8004503A），请检查扬声器 / 耳机"
+    return "{}: {}".format(exc.__class__.__name__, text)
 
 
 class VoiceEngine:
@@ -40,6 +111,7 @@ class VoiceEngine:
 
         self.available = False          # 线程真正初始化成功后才置 True
         self.resolved_voice = None      # 实际选中的音色名
+        self.error = None               # 初始化失败的原因（供 --test-voice 提示）
         self._pending = collections.deque()
         self._cv = threading.Condition()
         self._stop = threading.Event()
@@ -76,12 +148,18 @@ class VoiceEngine:
             if kind == "rep":
                 if not self.announce_reps:
                     return False
+                # 报数最重要：清掉未播的旧报数，插到队首，必要时挤掉最旧的一条点评，
+                # 避免“第N次”排在一条长点评后面，等播完人已经做到第 N+3 次了。
                 self._pending = collections.deque(x for x in self._pending if x[0] != "rep")
-            elif not self.announce_feedback:
-                return False
-            if len(self._pending) >= 3:
-                return False
-            self._pending.append((kind, text))
+                if len(self._pending) >= 3:
+                    self._pending.popleft()          # 挤掉文件最旧的点评（它最可能已过时）
+                self._pending.appendleft((kind, text))
+            else:
+                if not self.announce_feedback:
+                    return False
+                if len(self._pending) >= 3:
+                    return False
+                self._pending.append((kind, text))
             self._cv.notify()
         return True
 
@@ -117,8 +195,15 @@ class VoiceEngine:
             self.available = True
             self._log("[Voice] 语音已启用：{}".format(self.resolved_voice or "系统默认音色"))
         except Exception as exc:  # noqa: BLE001 语音失败不影响主程序
-            self._log("[Voice] 初始化失败，语音关闭：{}".format(exc))
+            self.error = _describe_error(exc)
+            self._log("[Voice] 初始化失败，语音关闭：{}".format(self.error))
             self.enabled = False
+            # init 失败时也要配对释放本线程的 COM 单元（成功路径由 finally 负责）。
+            if comtypes is not None:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception:  # noqa: BLE001
+                    pass
             return
 
         try:
