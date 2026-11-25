@@ -39,3 +39,5 @@ class ShallowSquatRuleEngine(SquatRuleEngine):
             "（浅蹲的到位标准是 130 度以下）。请用中文给一句不超过 20 字的点评，"
             "只输出这句话，不要引号。"
         ).format(n=event["count"], side=side, ang=event["min_angle"])
+    # 浅蹲幅度浅，两腿角度容易一前一后越过阈值，双侧约束会导致大量漏计；这里显式关闭
+    require_both_legs = False

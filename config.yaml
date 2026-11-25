@@ -95,8 +95,8 @@ exercises:
     min_rep_sec: 0.6         # 防作弊：一次弯举（伸直->到位->伸直）最短耗时，低于此值不计数
   shallow_squat:
     min_kp: 6                # 和深蹲一样只看髋/膝/踝
-    down_angle: 130          # 膝盖弯到 130° 以下算做到
-    up_angle: 165            # 回到 165° 以上算一次
+    down_angle: 145          # 膝盖弯到 145° 以下算做到（实测浅蹲最低约 135-140°）
+    up_angle: 168            # 回到 168° 以上算一次
     min_rep_frames: 6
   stand:
     min_kp: 6                # 站立只看髋/膝/踝 6 个点
