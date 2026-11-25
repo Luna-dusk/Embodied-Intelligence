@@ -315,8 +315,9 @@ python -m pytest test_pose_rules.py test_pose_squat_runner.py test_person_select
 
 ## 后续计划
 
-- [ ] ONNX 导出 + onnxruntime / TensorRT 推理与速度对比
-- [ ] 摄像头断线自动重连、显存不足自动降级
+- [x] ONNX 导出 + onnxruntime 对比（结论：本机不采用，见「已知限制 8」）
+- [x] 摄像头断线自动重连、显存不足自动降级（`CameraSource` 重连 + OOM 后切 CPU）
+- [x] 结业复盘：对照 70 天路线逐条自评 → [结业复盘.md](结业复盘.md)
 - [ ] 更多场景数据微调，提升跨环境泛化
 - [ ] `--action-mode all` 的交叉误计抑制（优先级门控）
-- [ ] 结业复盘报告与技术博客
+- [ ] 技术博客
