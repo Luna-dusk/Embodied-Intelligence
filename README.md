@@ -319,5 +319,5 @@ python -m pytest test_pose_rules.py test_pose_squat_runner.py test_person_select
 - [x] 摄像头断线自动重连、显存不足自动降级（`CameraSource` 重连 + OOM 后切 CPU）
 - [x] 结业复盘：对照 70 天路线逐条自评 → [结业复盘.md](结业复盘.md)
 - [ ] 更多场景数据微调，提升跨环境泛化
-- [ ] `--action-mode all` 的交叉误计抑制（优先级门控）
-- [ ] 技术博客
+- [x] `--action-mode all` 的交叉误计抑制（已尝试三版，回退；见「已知限制 6」）
+- [x] 技术博客：[从 84% 误判到 98.3%：一个实时动作计数器的六个坑](技术博客-动作计数.md)
