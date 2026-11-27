@@ -20,7 +20,7 @@
 运行（Windows）::
 
     conda activate yolov8
-    cd /d D:\\yolo\\ultralytics-main
+    cd /d pose-squat-coach
 
     # API Key 只走环境变量（不写进 config.yaml）；不配或调用失败会自动用规则兜底。
     set LLM_API_KEY=sk-xxxx

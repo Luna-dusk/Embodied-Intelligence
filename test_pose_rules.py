@@ -15,7 +15,7 @@
 关键点全部用合成数据构造（(17, 3) 的 numpy 数组），不依赖摄像头 / 模型 / LLM，
 因此可脱离硬件、快速且确定性地运行（冷却窗口用可注入的假时钟，不真的 sleep）。
 
-运行（Windows）：在 D:\\yolo\\ultralytics-main 目录下
+运行（Windows）：在本仓库根目录下
 
     conda activate yolov8
     python -m pytest test_pose_rules.py -q

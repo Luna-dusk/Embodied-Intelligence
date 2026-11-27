@@ -4,7 +4,7 @@
 用法（站在摄像头前，做你要测的动作：举手 / 弯举 / 深蹲等）::
 
     conda activate yolov8
-    cd D:\\yolo\\ultralytics-main
+    cd pose-squat-coach
     python diag_camera.py
 
 它跑约 25 秒，每 15 帧打印一次。把终端输出整段贴给助手即可。

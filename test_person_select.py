@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """多人选人（PersonSelector / pick_person_tracked）的单元测试。
 
-跑法（在 D:\\yolo\\ultralytics-main 下）：
+跑法（在本仓库根目录下）：
     python -m pytest test_person_select.py -q
 """
 
