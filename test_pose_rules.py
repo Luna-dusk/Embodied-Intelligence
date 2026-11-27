@@ -734,3 +734,47 @@ def test_warning_event_uses_calibrated_side_angles():
     assert abs(ev["min_angle"] - (0.5 * 80 + 90)) < 3.0, ev
     assert abs(ev["left_min"] - (0.5 * 80 + 90)) < 3.0, ev
     assert abs(ev["right_min"] - (0.5 * 130 + 90)) < 3.0, ev
+
+
+# ====================== 11. 高抬腿与深蹲的交叉误计 ======================
+def _feed_legs(engine, kp, left_deg, right_deg, n=1):
+    """左右腿分别摆成不同角度，喂 n 帧，返回产生的事件。"""
+    out = []
+    for _ in range(n):
+        set_leg(kp, "left", left_deg, (100, 200))
+        set_leg(kp, "right", right_deg, (180, 200))
+        out += engine.update(kp)[2]
+    return out
+
+
+def test_alternating_legs_are_not_a_squat():
+    """两腿都弯过、但不同时弯（高抬腿的形态）-> 不计数。
+
+    回归：旧判据只看「整轮里两腿各自的最低角」，交替动作里两腿先后都会弯到 80°，
+    判据必然放行；实测 55 次高抬腿会给深蹲引擎贡献 18 次假计数。
+    """
+    engine = SquatRuleEngine()
+    kp = blank()
+
+    _feed_legs(engine, kp, 170, 170, 6)      # 站立
+    _feed_legs(engine, kp, 80, 165, 3)       # 左腿先弯（右腿还直着）
+    _feed_legs(engine, kp, 80, 100, 3)       # 右腿这时才弯
+    events = _feed_legs(engine, kp, 165, 100, 3)   # 左腿回到站立 -> 关窗判定
+
+    assert events == [], events
+    assert engine.count == 0
+    assert engine.last_skip_reason == "single_leg"
+
+
+def test_one_leg_never_bent_is_not_a_squat():
+    """整轮里右腿始终没弯 -> 不是深蹲（原有判据，不能被新判据顶掉）。"""
+    engine = SquatRuleEngine()
+    kp = blank()
+
+    _feed_legs(engine, kp, 170, 172, 6)
+    _feed_legs(engine, kp, 80, 172, 3)
+    events = _feed_legs(engine, kp, 175, 175, 3)
+
+    assert events == [], events
+    assert engine.count == 0
+    assert engine.last_skip_reason == "single_leg"

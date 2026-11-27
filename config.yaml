@@ -84,6 +84,9 @@ exercises:
     min_rep_frames: 6        # 防作弊：一次深蹲至少看到 6 个有效帧。低帧率下 3 帧跳变也能
                              # 凑够 0.5s（5fps × 3 帧 = 0.6s），只按时间拦不住
     symmetry_tol_deg: 20     # 左右对称性：两腿角度差 > 20° 判为“动作不标准”
+    both_legs_lag_deg: 15    # 两腿「同时性」判据：最深那一刻另一条腿离它自己的最低点
+                             # 还差 > 15°、且左右差 > symmetry_tol 时，判为单腿动作
+                             # （高抬腿左右交替）不计深蹲。调大更宽松
     symmetry_enforce: false  # false=不标准也照常计数（只在 HUD 提示）；true=不标准就不计数
     rep_timeout_sec: 15      # 一次动作超过这么久没回到站立（人走开/停半路）即作废，避免污染下一次
   curl:

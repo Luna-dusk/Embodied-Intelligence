@@ -62,6 +62,7 @@ SKIP_TOO_FAST = "too_fast"                   # 一次动作太快，疑似抖动
 SKIP_ASYMMETRIC = "asymmetric"               # 左右腿角度差过大，判定不标准
 SKIP_FEW_FRAMES = "few_frames"               # 有效帧数不足（低帧率下的跳变常栽在这）
 SKIP_SWITCHED = "switched"                   # 跟踪目标切换，本次作废
+SKIP_SINGLE_LEG = "single_leg"               # 只有一条腿在弯（高抬腿/走路），不是双腿动作
 SKIP_REASON_CN = {
     SKIP_NOT_DEEP_ENOUGH: "未到最低点",
     SKIP_TIMEOUT: "超时作废",
@@ -69,6 +70,7 @@ SKIP_REASON_CN = {
     SKIP_ASYMMETRIC: "左右不均衡未计数",
     SKIP_FEW_FRAMES: "有效帧不足未计数",
     SKIP_SWITCHED: "目标切换未计数",
+    SKIP_SINGLE_LEG: "单腿动作未计数",
 }
 
 
@@ -164,7 +166,7 @@ class BaseRuleEngine:
                  angle_median_window_sec=0.0, angle_spike_deg=25.0,
                  depth_median_window=0, min_rep_frames=0,
                  depth_calib_a=1.0, depth_calib_b=0.0,
-                 recover_rise_deg=0.0,
+                 recover_rise_deg=0.0, both_legs_lag_deg=15.0,
                  time_fn=None):
         self.down_angle = float(self.default_down_angle if down_angle is None else down_angle)
         self.up_angle = float(self.default_up_angle if up_angle is None else up_angle)
@@ -212,6 +214,10 @@ class BaseRuleEngine:
         # 弯举这类动作的"手臂伸直位"会在 150~178 之间浮动，用固定的 up_angle 卡，
         # 差几度没够到就会把连续两次合并成一次。0 = 关闭（保持原有行为）。
         self.recover_rise_deg = float(recover_rise_deg)
+        # 两腿「同时性」阈值：最深那一刻，另一条腿离它自己的最低点还差多少度，
+        # 才算「两腿不是一起弯」。深蹲两腿几乎同步（实测 72 次最大 3.6°），
+        # 高抬腿是左右交替（滞后普遍 20°~78°）。
+        self.both_legs_lag_deg = float(both_legs_lag_deg)
         self._angle_win = {}
         self._raw_angles = {}
         self._rep_samples = {}
@@ -227,6 +233,9 @@ class BaseRuleEngine:
         self.asymmetry = None                           # 最近一帧左右角度差（单侧则 None）
         self._deepest_angle = None                      # 本次动作最深的角度
         self._asym_at_deepest = None                    # 最深那一刻的左右差（对称性以此为准）
+        self._other_at_deepest = None                   # 最深那一刻另一侧的角度（同时性判据）
+        self._opposite_side = None                      # 上面那个角度属于哪一侧
+        self.last_rep_audit = None                      # 最近一次计数的内部快照（供子类否决）
         self._down_start_ts = None                      # 进入“到位”的时刻
         self.recent_mins = collections.deque(maxlen=5)  # 最近几次的最低角（喂给 LLM 看趋势）
         self.last_skip_reason = None                    # 最近一次没计数的原因
@@ -322,6 +331,16 @@ class BaseRuleEngine:
             if self._deepest_angle is None or ang < self._deepest_angle:
                 self._deepest_angle = ang
                 self._asym_at_deepest = self.asymmetry
+                # 同一帧记下另一侧角度：它是「两腿是否同时弯」的判据
+                # （高抬腿是左右交替，另一侧这一刻仍接近伸直）。
+                _other_name, _other_val = None, None
+                for _n, (_v, _c) in angles.items():
+                    if _n == side:
+                        continue
+                    if _other_val is None or _v < _other_val:
+                        _other_name, _other_val = _n, _v
+                self._other_at_deepest = _other_val
+                self._opposite_side = _other_name
 
             # 每一帧都独立记录左右各自的最低角（不只看当前主导侧），
             # 这样事件 / 点评才能说清「左腿最低多少、右腿最低多少」。
@@ -604,6 +623,16 @@ class BaseRuleEngine:
             event["ascend_sec"] = float(ascend)
         if min_ang is not None:
             self.recent_mins.append(round(self._true_angle(min_ang), 1))
+        # 内部快照：子类（如深蹲的同时性判据）可据此否决这一次计数。
+        # 必须在这里拍，_reset_rep() 之后这些字段就没了。
+        self.last_rep_audit = {
+            "side": side,
+            "min_angle": min_ang,
+            "asym_at_deepest": self._asym_at_deepest,
+            "other_at_deepest": self._other_at_deepest,
+            "opposite_side": self._opposite_side,
+            "leg_mins": dict(self.min_angle_this_rep),
+        }
         return event
 
     def _make_warning(self, reason, side, min_ang, duration=None, asymmetry=None, now=None):
@@ -647,6 +676,8 @@ class BaseRuleEngine:
         self.rep_side_votes = {j[0]: 0 for j in self.joints}
         self._deepest_angle = None
         self._asym_at_deepest = None
+        self._other_at_deepest = None
+        self._opposite_side = None
         self._down_start_ts = None
         self._in_rep = False
         self._rep_start_ts = None

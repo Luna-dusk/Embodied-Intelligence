@@ -13,6 +13,7 @@ from .base import (
     RIGHT_HIP,
     RIGHT_KNEE,
     SIDE_CN,
+    SKIP_SINGLE_LEG,
     BaseRuleEngine,
 )
 from .registry import register
@@ -138,14 +139,46 @@ class SquatRuleEngine(BaseRuleEngine):
             if event.get("type") != "rep":
                 kept.append(event)
                 continue
-            left = self._leg_min.get("left")
-            right = self._leg_min.get("right")
-            # 两侧都测到了，但有一侧没弯够 -> 这不是深蹲（多半在抬腿），丢弃
-            if left is not None and right is not None and (
-                    left >= self.up_angle or right >= self.up_angle
-):
+            if self._one_leg_never_bent():
+                # 整轮里有一条腿几乎没弯过 -> 不是深蹲（这条一直有效）
                 self.count = max(0, self.count - 1)
+                self.last_skip_reason = SKIP_SINGLE_LEG
+            elif self._legs_not_in_phase():
+                # 两条腿都弯过，但不同时弯（高抬腿是左右交替）
+                self.count = max(0, self.count - 1)
+                self.last_skip_reason = SKIP_SINGLE_LEG
             else:
                 kept.append(event)
         self._leg_min.clear()
         return side, angle, kept
+
+    def _one_leg_never_bent(self):
+        """整轮里有一条腿始终没弯到 UP 以下（另一条腿在单独动）。"""
+        left = self._leg_min.get("left")
+        right = self._leg_min.get("right")
+        if left is None or right is None:
+            return False
+        return left >= self.up_angle or right >= self.up_angle
+
+    def _legs_not_in_phase(self):
+        """两条腿都弯了，但不是同一时刻弯的。
+
+        判据（同时成立）：
+        1. 最深那一刻左右差 > ``symmetry_tol_deg``；
+        2. 那一刻另一条腿离它自己的最低点还差 > ``both_legs_lag_deg``。
+
+        只看第 1 条会误杀「左右不均匀、但两腿确实一起蹲」的动作（实测 asym 能到 50°）；
+        只看第 2 条会误伤一条腿略微先到位的深蹲。两条一起才指向「交替动作」。
+        """
+        audit = self.last_rep_audit or {}
+        asym = audit.get("asym_at_deepest")
+        other_now = audit.get("other_at_deepest")
+        other_name = audit.get("opposite_side")
+        leg_mins = audit.get("leg_mins") or {}
+        if asym is None or other_now is None or other_name is None:
+            return False                  # 另一侧被遮挡：没有判据，按老行为放行
+        other_min = leg_mins.get(other_name)
+        if other_min is None:
+            return False
+        lag = float(other_now) - float(other_min)
+        return float(asym) > self.symmetry_tol_deg and lag > self.both_legs_lag_deg

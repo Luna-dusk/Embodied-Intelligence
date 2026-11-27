@@ -75,6 +75,7 @@ _DEFAULTS = {
             "up_margin_deg": 10,
             "min_rep_sec": 0.5, "symmetry_tol_deg": 20, "symmetry_enforce": True,
             "rep_timeout_sec": 15, "calib_min_angle": 140,
+            "both_legs_lag_deg": 15,   # 两腿同时性判据（见 pose_rules/squat.py）
             "min_rep_frames": 6,     # 本次深蹲至少看到 6 个有效帧（低帧率防误计）
         },
         "curl": {"down_angle": 60, "up_angle": 150, "min_kp": 6,
