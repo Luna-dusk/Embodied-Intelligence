@@ -21,6 +21,8 @@
 - [目录结构](#目录结构)
 - [常见问题](#常见问题)
 - [后续计划](#后续计划)
+- [许可与致谢](#许可与致谢)
+- [复现实测数据](#复现实测数据)
 
 ---
 
@@ -324,3 +326,19 @@ python -m pytest test_pose_rules.py test_pose_squat_runner.py test_person_select
 - [x] `--action-mode all` 的交叉误计抑制（已尝试三版，回退；见「已知限制 6」）
 - [x] 技术博客 A（计数）：[从 84% 误判到 98.3%：一个实时动作计数器的六个坑](技术博客-动作计数.md)
 - [x] 技术博客 B（全景）：[从关键点到教练话术：一个「视觉 × LLM」健身应用的全景](技术博客-项目全景.md)
+
+---
+
+## 许可与致谢
+
+- 本仓库代码以 **AGPL-3.0** 发布，见 [LICENSE](LICENSE)。
+- 姿态估计依赖 [Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics)（AGPL-3.0），由 `requirements.txt` 通过 pip 安装，本仓库不携带其源码。
+- 动作规则引擎、LLM 反馈链路、工具链、测试与文档为本项目原创。
+
+## 复现实测数据
+
+仓库不包含素材视频与模型权重（体积原因）。要复跑 README 里的计数对比：
+
+1. 把 `yolov8n-pose.pt` 放到仓库根目录（首次运行 `ultralytics` 也会自动下载）；
+2. 按 README「实测数据」表里标注的时长与动作录制视频，或用 `tools/make_pose_dataset.py` 生成数据集；
+3. `python pose_squat.py --source 你的视频.mp4 --no-show --no-voice --action-mode squat`。
