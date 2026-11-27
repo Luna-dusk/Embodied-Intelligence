@@ -867,6 +867,7 @@ def main(argv=None):
 
     # 可重入：清掉上一次运行残留的停止信号 / 队列，保证 LLM 线程这次能正常起来。
     STOP.clear()
+    _LLM_HISTORY.clear()      # 同一进程再次调用 main() 时，不带上一次的会话记忆
     for _q in (event_queue, feedback_queue):
         while not _q.empty():
             try:

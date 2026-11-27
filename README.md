@@ -247,15 +247,17 @@ llm:
 
 ```powershell
 python -m pytest test_pose_rules.py test_pose_squat_runner.py test_person_select.py `
-                 test_batch_c.py test_session_stats.py -q
+                 test_batch_c.py test_session_stats.py test_reconnect.py `
+                 test_voice.py -q
 ```
 
-**50 个用例**，覆盖：
+**61 个用例**，覆盖：
 
 - 关节角计算、状态机计数、抗噪滤波、帧数门槛、深度标定
 - 多人选择与跟踪迟滞
 - YOLO pose 标签编解码、手写 IoU / NMS / Soft-NMS
 - 日志双写、每日统计合并写
+- 摄像头断线重连（注入假 capture）、语音队列顺序与背压
 
 ### 辅助工具
 
@@ -288,7 +290,7 @@ python -m pytest test_pose_rules.py test_pose_squat_runner.py test_person_select
 ├── session_stats.py           # 日志落盘 + 每日统计
 ├── voice.py                   # TTS 播报
 ├── tools/                     # 评估、标注、训练、标定工具
-├── tests 5 个文件              # 50 个用例
+├── tests 7 个文件              # 61 个用例
 └── logs/ stats/ snapshots/    # 运行时产物（gitignore）
 ```
 

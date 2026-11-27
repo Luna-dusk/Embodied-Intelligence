@@ -621,8 +621,8 @@ class BaseRuleEngine:
             "min_angle": self._true_angle(min_ang),
             "target_angle": float(self.down_angle),
             "ts": now,
-            "left_min": self.min_angle_this_rep.get("left"),
-            "right_min": self.min_angle_this_rep.get("right"),
+            "left_min": self._true_angle(self.min_angle_this_rep.get("left")),
+            "right_min": self._true_angle(self.min_angle_this_rep.get("right")),
         }
         if duration is not None:
             event["duration"] = float(duration)

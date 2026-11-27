@@ -704,3 +704,33 @@ def test_depth_calibration_identity_by_default():
     assert engine.depth_calib_a == 1.0 and engine.depth_calib_b == 0.0
     assert engine._true_angle(78.4) == 78.4
     assert engine._true_angle(None) is None
+
+
+def test_warning_event_uses_calibrated_side_angles():
+    """告警事件的 min_angle / left_min / right_min 必须一起走标定换算。
+
+    回归：_make_warning 曾经直接用原始 2D 角度填 left_min/right_min，
+    于是同一条告警里 min_angle 是标定值、左右最小值是原始值，单位对不上。
+    """
+    clock = FakeClock()
+    engine = SquatRuleEngine(down_angle=90, up_angle=160, min_rep_sec=0.0,
+                             symmetry_tol_deg=20, symmetry_enforce=True,
+                             depth_calib_a=0.5, depth_calib_b=90.0, time_fn=clock)
+    kp = blank()
+    events = []
+
+    for _ in range(2):                       # 左腿 80°、右腿只到 130° -> 判 asymmetric
+        set_leg(kp, "left", 80, (100, 200))
+        set_leg(kp, "right", 130, (180, 200))
+        events += engine.update(kp)[2]
+    for _ in range(2):                       # 回到站立，触发判定
+        set_leg(kp, "left", 175, (100, 200))
+        set_leg(kp, "right", 175, (180, 200))
+        events += engine.update(kp)[2]
+
+    warns = [e for e in events if e.get("type") == "warning"]
+    assert warns and warns[0]["reason"] == "asymmetric", events
+    ev = warns[0]
+    assert abs(ev["min_angle"] - (0.5 * 80 + 90)) < 3.0, ev
+    assert abs(ev["left_min"] - (0.5 * 80 + 90)) < 3.0, ev
+    assert abs(ev["right_min"] - (0.5 * 130 + 90)) < 3.0, ev
