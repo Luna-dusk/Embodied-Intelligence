@@ -117,3 +117,42 @@ def test_tracked_pauses_when_nobody_valid():
     empty = np.zeros((0, 17, 3))
     kp, _area, _count, valid, switched = pick_person_tracked(_Result(empty), sel)
     assert kp is None and valid is False and switched is False
+
+
+# ====================== 左右腿串位检测（side_check）======================
+def _pose(hip_l=100, hip_r=200, knee_l=100, knee_r=200, conf=0.9):
+    """构造一副只有髋/膝有意义的关键点。"""
+    kp = np.zeros((17, 3), dtype=float)
+    kp[:, 2] = conf
+    kp[11] = (hip_l, 300, conf)
+    kp[12] = (hip_r, 300, conf)
+    kp[13] = (knee_l, 200, conf)
+    kp[14] = (knee_r, 200, conf)
+    return kp
+
+
+def test_side_sanity_flags_crossed_knees():
+    """连续 N 帧「膝的顺序与髋相反」-> 判为串位、返回不可用；恢复后立刻放行。"""
+    from side_check import SideSanity
+
+    sanity = SideSanity(max_cross_frames=3, conf_thres=0.5)
+    normal = _pose()
+    crossed = _pose(knee_l=220, knee_r=120)      # 膝盖左右互换
+
+    assert sanity.update(normal) is True         # 正常
+    assert sanity.update(crossed) is True        # 第 1 帧翻转，还没到阈值
+    assert sanity.update(crossed) is True        # 第 2 帧
+    assert sanity.update(crossed) is False       # 第 3 帧 -> 判定串位
+    assert sanity.suspect is True
+    assert sanity.update(normal) is True         # 恢复正常，立刻放行
+    assert sanity.suspect is False
+
+
+def test_side_sanity_ignores_missing_or_low_conf():
+    """没人 / 关键点不可信 / 关闭阈值时一律放行，不能因为遮挡就停掉计数。"""
+    from side_check import SideSanity
+
+    sanity = SideSanity(max_cross_frames=2, conf_thres=0.5)
+    assert sanity.update(None) is True
+    assert sanity.update(_pose(conf=0.1)) is True
+    assert SideSanity(max_cross_frames=0).update(_pose(knee_l=220, knee_r=120)) is True

@@ -66,6 +66,9 @@ _DEFAULTS = {
         "person_iou": 0.25,
         "person_lost_frames": 5,
         "person_switch_frames": 6,
+        # 左右腿关键点串位检测：连续多少帧「膝的左右顺序」与「髋的左右顺序」相反
+        # 就暂停计数（实测正常动作最长 4 帧，含弓步的视频 70 帧）。0 = 关闭
+        "side_check_frames": 8,
     },
     "active_exercises": ["squat", "curl", "stand", "hand_raise"],
     "exercises": {

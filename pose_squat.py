@@ -57,6 +57,7 @@ from ultralytics import YOLO
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 import person_select
 from person_select import PersonSelector, pick_person_tracked
+from side_check import SideSanity
 from pose_rules import SIDE_CN, create_engine
 from pose_rules.base import SKIP_REASON_CN
 from voice import BeepPlayer, VoiceEngine
@@ -837,6 +838,11 @@ def main(argv=None):
             switch_frames=int(runtime.get("person_switch_frames", 6)),
         )
     engine_by_name = {eng.name: eng for eng in engines}
+    # 左右腿串位检测（弓步时模型会把膝盖判给错误的一侧）：连续 N 帧顺序翻转
+    # 就暂停计数，宁可少算也不要算错。0 = 关闭。
+    side_sanity = SideSanity(max_cross_frames=int(runtime.get("side_check_frames", 8)),
+                             conf_thres=pose_kp_conf)
+    side_warn_ts = 0.0
     # 视频文件模式默认静音：文件跑得比实时快，播报会变成一路连读；
     # 要看播报请显式加 --voice。摄像头（实时）仍按 config.yaml 的开关。
     if args.voice is None:
@@ -1013,6 +1019,11 @@ def main(argv=None):
                 # 此时作废会把正在做的一次动作凭空抹掉（实测弯举少 1 次）。
                 for eng in engines:
                     eng.abort_rep()
+            side_ok = side_sanity.update(keypoints if pose_valid else None)
+            if not side_ok and time.time() - side_warn_ts > 5.0:
+                side_warn_ts = time.time()
+                print("[Warn] 左右腿关键点疑似串位（连续 {} 帧顺序翻转），已暂停计数；"
+                      "请调整机位，避免双腿在画面上交叠。".format(side_sanity.crossed_frames))
             if not pose_valid and time.time() - invalid_warn_ts > 5.0:
                 invalid_warn_ts = time.time()
                 print("[Warn] 未检测到完整人形（高置信关键点 < {} 个），已暂停计数；"
@@ -1026,7 +1037,8 @@ def main(argv=None):
             for eng in engines:
                 # pose_valid=False 时喂 None：不计数，同时触发引擎的“超时作废”，
                 # 清掉人离开前残留的动作窗口。
-                _side, _angle, events = eng.update(keypoints if pose_valid else None)
+                _side, _angle, events = eng.update(
+                    keypoints if (pose_valid and side_ok) else None)
                 for event in events:
                     # 视频模式下 event["ts"] 是视频时间（秒）；另存墙上时间给点评线程判新旧。
                     event["wall_ts"] = time.time()
@@ -1082,6 +1094,10 @@ def main(argv=None):
                 hint = missing_part_hint(keypoints)
                 text = "未检测到完整人形，已暂停计数" + ("｜" + hint if hint else "")
                 frame = draw_cn_text(frame, text, org=(20, frame.shape[0] - 40), size=26,
+                                     color=(0, 165, 255))
+            elif not side_ok:
+                frame = draw_cn_text(frame, "左右腿交叉，疑似关键点串位，已暂停计数",
+                                     org=(20, frame.shape[0] - 40), size=26,
                                      color=(0, 165, 255))
             y = 60
             for eng in engines:
