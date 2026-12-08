@@ -1,0 +1,46 @@
+# 本机环境配置和敏感信息
+# 密码、密钥、令牌等请放在下面这些文件里，不要提交
+.env
+.env.*
+*.local
+secrets.*
+*.secret
+credentials.json
+
+# 密钥
+*.pem
+*.key
+id_rsa*
+id_ed25519*
+*.ppk
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+pyvenv.cfg
+
+# 数据集和模型文件（体积大，不提交）
+*.engine
+*.onnx
+*.pb
+*.pt
+*.pth
+*.h5
+*.weights
+data/
+datasets/
+checkpoints/
+runs/
+logs/
+*.mp4
+*.avi
+
+# 编辑器和系统文件
+.vscode/
+.idea/
+*.swp
+.DS_Store
+*~
