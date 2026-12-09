@@ -26,7 +26,20 @@ PYTHONPATH=src python3 -m pose_squat_coach --list-cameras
 
 深度流走 OpenNI，本项目不使用；如果以后要做 3D 姿态，再单独接 OpenNI / ROS 驱动。
 
-实测（OpenCV 4.1.1，640×480 MJPG）：**20.9 FPS** 采集。
+实测采集帧率（OpenCV 4.1.1，预热 10 帧后）：
+
+| 格式 | 分辨率 | 实测帧率 |
+|---|---|---|
+| MJPG | 640×480 | **30 FPS** |
+| YUYV | 640×480 | 29.5 FPS |
+| MJPG | 320×240 | 30 FPS |
+| MJPG | 1280×720 | 15 FPS |
+| MJPG | 1920×1080 | 15 FPS |
+| YUYV | 1280×720 | 7.1 FPS |
+
+冷启动第一秒会低一些（自动曝光还在收敛），预热后 640×480 MJPG 稳定在 30 FPS。
+GStreamer 的 `jpegdec` 和 `nvjpegdec`（硬件 JPEG 解码）都可用，但 640×480 下 CPU 解码
+已经够 30 FPS，不需要换管线。
 
 ## 为什么不在 Nano 上用 ultralytics
 
@@ -80,7 +93,7 @@ PYTHONPATH=src python3 -m pose_squat_coach --backend tensorrt --source /dev/vide
 
 | 项目 | 结果 |
 |---|---|
-| 摄像头采集（640×480 MJPG） | 20.9 FPS |
+| 摄像头采集（640×480 MJPG） | 30 FPS（预热后） |
 | ONNX 推理（PC，CPU） | 40 ms/帧（约 23 FPS） |
 | TensorRT 引擎构建（FP16，workspace 1024） | 约 13 分钟 |
 | TensorRT 推理（640×640 静态图，含前处理/后处理） | 76 ms/帧（约 13 FPS） |
