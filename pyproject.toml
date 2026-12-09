@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=40.8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pose-squat-coach"
+version = "1.2.0"
+description = "YOLOv8-Pose 动作计数 + LLM 实时教练（Windows / Linux / Jetson）"
+requires-python = ">=3.6"
+dependencies = [
+    "numpy",
+    "opencv-python",
+    "PyYAML",
+    "Pillow",
+    "requests",
+]
+
+[project.scripts]
+pose-squat-coach = "pose_squat_coach.app:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

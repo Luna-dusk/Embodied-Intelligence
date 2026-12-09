@@ -1,0 +1,5 @@
+# Linux / Windows 电脑：ultralytics 推理后端
+# 有 NVIDIA 显卡时按 PyTorch 官网选择对应的 CUDA 版本
+torch>=2.0
+torchvision>=0.15
+ultralytics>=8.0

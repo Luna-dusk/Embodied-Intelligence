@@ -1,0 +1,15 @@
+# Jetson Nano / JetPack 4.6（Ubuntu 18.04，Python 3.6）
+#
+# 不要用 pip 覆盖系统自带的 numpy 1.13 / OpenCV 4.1 / TensorRT 8.2。
+# 这里只装纯 Python 的辅助包：
+PyYAML==5.4.1
+Pillow==8.3.2
+requests==2.27.1
+#
+# 推理后端二选一：
+#   * TensorRT（推荐）：JetPack 自带 tensorrt 8.2，但 Python 绑定需要 pycuda，
+#     pycuda 没有 arm64 轮子，需要源码编译，见 docs/jetson.md。
+#   * ONNX Runtime：PyPI 没有 Python 3.6 的 aarch64 轮子，不要尝试 pip install。
+#
+# 语音：sudo apt install espeak-ng
+# 摄像头工具：sudo apt install v4l-utils

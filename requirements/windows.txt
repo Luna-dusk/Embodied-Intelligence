@@ -1,0 +1,4 @@
+# Windows 语音（SAPI5）
+pyttsx3>=2.90
+comtypes>=1.1
+pywin32>=300

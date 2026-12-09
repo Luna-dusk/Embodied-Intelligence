@@ -1,9 +1,18 @@
 # 姿态识别健身教练 · YOLOv8-Pose + 规则引擎 + LLM 反馈
 
-用摄像头（或视频）实时识别深蹲、哑铃弯举、站立、举手四个动作，**按关节角度与状态机精确计数**，
+用摄像头（或视频）实时识别深蹲、哑铃弯举、站立、举手等动作，**按关节角度与状态机精确计数**，
 再由 LLM 根据结构化事件给出不超过 40 字的个性化点评，支持语音播报与屏幕叠加。
 
-> 这是「YOLO 视觉识别学习路线」的结业项目：从关键点检测 → 几何规则 → 事件 → LLM 反馈的完整闭环。
+支持三种运行环境：
+
+| 环境 | 推理后端 | 语音 | 说明 |
+|---|---|---|---|
+| Windows 10/11 | ultralytics（PyTorch） | SAPI5 | 原开发环境 |
+| Linux 电脑 | ultralytics（PyTorch） | espeak-ng | 有 NVIDIA 显卡更佳 |
+| Jetson Nano（JetPack 4.6） | TensorRT | espeak-ng | 摄像头用 Astra Pro Plus 的 RGB 流 |
+
+> 注意：Jetson Nano 的 Python 3.6 装不上 ultralytics 8.x / PyTorch 2.x。
+> 在 Nano 上请用 ONNX + TensorRT 后端（见下文「Jetson 部署」）。
 
 ---
 
@@ -12,17 +21,14 @@
 - [效果](#效果)
 - [功能特性](#功能特性)
 - [快速开始](#快速开始)
+- [推理后端](#推理后端)
+- [Jetson 部署（Astra Pro Plus）](#jetson-部署astra-pro-plus)
 - [配置说明](#配置说明)
 - [动作与判定规则](#动作与判定规则)
-- [架构](#架构)
-- [实测数据](#实测数据)
-- [已知限制与边界](#已知限制与边界)
-- [测试](#测试)
 - [目录结构](#目录结构)
-- [常见问题](#常见问题)
-- [后续计划](#后续计划)
+- [测试](#测试)
+- [已知限制](#已知限制)
 - [许可与致谢](#许可与致谢)
-- [复现实测数据](#复现实测数据)
 
 ---
 
@@ -33,7 +39,7 @@
 [Event] 第1次 squat side=right min_angle=83.9° 用时0.80s 提示音=ok
 [LLM] 首字 0.53s，总计 0.76s
 [LLM] 深蹲 第1次（右侧，min=84°）-> 下蹲太浅了，再往下蹲点
-[统计] 已写入 stats\daily.csv（今天已完成：squat 1 个（最深 84°））
+[统计] 已写入 stats/daily.csv（今天已完成：squat 1 个（最深 84°））
 结束：处理 359 帧，用时 8.0s，平均 44.8 FPS（推理 20 ms/帧）；深蹲 1 次
 ```
 
@@ -47,61 +53,45 @@
 |---|---|
 | **多动作并行** | 深蹲 / 哑铃弯举 / 站立 / 举手，`RuleEngine` 统一注册，同一帧各引擎独立计算 |
 | **精确计数** | 关节角阈值 + 四状态机（站/下降/蹲底/上升），杜绝反复抖动重复计数 |
-| **抗噪** | Hampel 单帧跳变抑制（计数路径）+ 零相位中值（深度路径），互不干扰 |
+| **抗噪** | Hampel 单帧跳变抑制 + 零相位中值，互不干扰 |
 | **自适应阈值** | 开场 3 秒静止校准，UP = 站立角 − 10°，DOWN = 站立角 × 60% |
-| **多人场景** | IoU 跟踪 + 迟滞锁定目标，旁边有人经过不会串人；真有多人时自动作废进行中的动作 |
-| **左右串位保护** | 髋/膝的左右顺序连续 8 帧相反即判为关键点串位，暂停计数并在画面提示，避免弓步时算出错深度 |
-| **LLM 点评** | OpenAI 兼容接口（DeepSeek / Ollama），流式输出、会话记忆、跨会话上下文 |
-| **语音播报** | Windows SAPI5 中文播报，`m` 键随时静音 |
-| **数据落盘** | `logs/session_YYYYMMDD.log` 全过程日志 + `stats/daily.csv` 每日统计 |
-| **降级兜底** | 无 API Key / 网络异常时自动退回内置规则点评，不阻塞画面 |
+| **多人场景** | IoU 跟踪 + 迟滞锁定目标；真有多人时自动作废进行中的动作 |
+| **左右串位保护** | 髋/膝左右顺序连续 8 帧相反即暂停计数并提示 |
+| **LLM 点评** | OpenAI 兼容接口（DeepSeek / Ollama），流式输出、会话记忆 |
+| **语音播报** | Windows SAPI5 / Linux espeak-ng，`m` 键静音 |
+| **数据落盘** | `logs/session_YYYYMMDD.log` + `stats/daily.csv` |
+| **多推理后端** | ultralytics / ONNX Runtime / TensorRT，配置文件或 `--backend` 切换 |
 
 ---
 
 ## 快速开始
 
-### 环境要求
+### 安装（Linux / Windows 电脑）
 
-- Windows 10/11，Python 3.10+
-- 有 NVIDIA 显卡更佳（CPU 也能跑，帧率约 1/3）
-
-### 安装
-
-```powershell
-conda create -n yolov8 python=3.11 -y
-conda activate yolov8
-pip install -r requirements.txt
+```bash
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt    # base + ultralytics
+# Windows 另加：
+pip install -r requirements/windows.txt
 ```
 
 ### 运行
 
-```powershell
-# 摄像头实时（默认）
+```bash
+# 方式一：包入口（推荐）
+PYTHONPATH=src python -m pose_squat_coach
+
+# 方式二：兼容入口（等价）
 python pose_squat.py
 
-# 视频文件（按原始分辨率显示，超出屏幕自动等比缩小）
-python pose_squat.py --source 素材视频.mp4
+# 列出摄像头设备（Linux / Jetson）
+PYTHONPATH=src python -m pose_squat_coach --list-cameras
 
-# 只测某个动作
-python pose_squat.py --source demo.mp4 --action-mode curl
-
-# 无窗口批处理（适合跑评测）
-python pose_squat.py --source demo.mp4 --no-show --no-voice
+# 指定设备或视频
+PYTHONPATH=src python -m pose_squat_coach --source /dev/video0
+PYTHONPATH=src python -m pose_squat_coach --source demo.mp4 --no-show --no-voice
 ```
-
-### 接入 LLM（可选）
-
-```powershell
-# 云端（DeepSeek）
-$env:LLM_API_KEY="sk-..."
-python tools\llm_check.py --repeat 2 --stream     # 先自检
-
-# 本地 Ollama（无需 Key）
-ollama run qwen2.5:3b
-python tools\llm_check.py --base-url http://localhost:11434/v1 --model qwen2.5:3b --key ollama
-```
-
-未配置 Key 时程序照常运行，只是点评换成内置文案。
 
 ### 快捷键
 
@@ -113,36 +103,137 @@ python tools\llm_check.py --base-url http://localhost:11434/v1 --model qwen2.5:3
 | `s` | 截图（存 `snapshots/`） |
 | `m` | 静音 / 取消静音 |
 
+### 接入 LLM（可选）
+
+```bash
+export LLM_API_KEY="sk-..."        # Windows CMD: set LLM_API_KEY=sk-...
+PYTHONPATH=src python -m pose_squat_coach
+```
+
+未配置 Key 时程序照常运行，只是点评换成内置文案。API Key 只从环境变量读取，不写进配置文件。
+
+---
+
+## 推理后端
+
+`runtime.backend` 可选 `auto` / `ultralytics` / `onnx` / `tensorrt`，也可以用 `--backend` 临时指定。
+
+| 后端 | 依赖 | 适用 |
+|---|---|---|
+| `ultralytics` | torch + ultralytics | Windows / Linux 电脑 |
+| `onnx` | onnxruntime | 有 onnxruntime 的环境 |
+| `tensorrt` | TensorRT + pycuda | Jetson Nano / JetPack 4.6 |
+
+`auto` 的尝试顺序：ultralytics → onnx → tensorrt。
+
+模型文件在 `configs/config.yaml` 的 `model` 段配置：
+
+```yaml
+model:
+  path: yolov8n-pose.pt                  # ultralytics
+  onnx_path: models/yolov8n-pose.onnx    # ONNX
+  engine_path: models/yolov8n-pose.engine  # TensorRT
+```
+
+---
+
+## Jetson 部署（Astra Pro Plus）
+
+### 1. 摄像头
+
+Astra Pro Plus 的 **RGB 流是标准 UVC 设备**（`lsusb` 里是 `2bc5:060f`），在 JetPack 上通常枚举为
+`/dev/video0`，支持 640×480 / 1280×720 / 1920×1080 @30fps（MJPG）。深度流走 OpenNI，本项目不用。
+
+```bash
+sudo apt install v4l-utils
+v4l2-ctl --list-devices
+PYTHONPATH=src python3 -m pose_squat_coach --list-cameras
+```
+
+确认设备后，`configs/config.yaml` 里设置：
+
+```yaml
+runtime:
+  camera_device: /dev/video0
+  camera_width: 640
+  camera_height: 480
+  camera_fourcc: MJPG
+```
+
+### 2. 导出 ONNX（在 PC 上）
+
+```bash
+python scripts/export_onnx.py --model yolov8n-pose.pt --imgsz 640 --opset 12
+```
+
+把生成的 `yolov8n-pose.onnx` 拷到板子的 `models/` 目录。**必须用 opset 12**：
+TensorRT 8.2 解析不了 ultralytics 默认的 opset 20。
+
+### 3. 构建 TensorRT 引擎（在板子上）
+
+```bash
+bash scripts/build_engine.sh models/yolov8n-pose.onnx models/yolov8n-pose.engine
+```
+
+### 4. 安装 pycuda
+
+TensorRT 的 Python 绑定需要 pycuda。JetPack 4.6 没有现成的 arm64 轮子，需要源码编译：
+
+```bash
+sudo apt install python3-dev
+export CUDA_ROOT=/usr/local/cuda-10.2
+export PATH=$CUDA_ROOT/bin:$PATH
+pip install pycuda==2019.1.2
+```
+
+编译需要几分钟。装好后 `python3 -c "import pycuda.autoinit"` 不报错即可。
+
+### 5. 运行
+
+```bash
+PYTHONPATH=src python3 -m pose_squat_coach --backend tensorrt --source /dev/video0
+```
+
+无窗口自检（适合先验证链路）：
+
+```bash
+PYTHONPATH=src python3 -m pose_squat_coach --backend tensorrt --source /dev/video0 \
+    --no-show --no-voice --max-seconds 10
+```
+
+### 6. 语音（可选）
+
+```bash
+sudo apt install espeak-ng
+PYTHONPATH=src python3 -m pose_squat_coach --test-voice
+```
+
 ---
 
 ## 配置说明
 
-所有参数集中在 `config.yaml`，**API Key 只从环境变量读取，绝不写进配置文件**。
+所有参数集中在 `configs/config.yaml`，**API Key 只从环境变量读取**。
 
 ```yaml
 model:
-  path: yolov8n-pose.pt        # 也可换成自己微调的权重
+  path: yolov8n-pose.pt
+  onnx_path: models/yolov8n-pose.onnx
+  engine_path: models/yolov8n-pose.engine
 
 runtime:
-  imgsz: 640                   # 推理分辨率；416/640/960 延迟几乎相同，640 关键点更准
-  person_conf: 0.35            # 检测框置信度阈值
-  person_lost_frames: 5        # 跟丢后保持目标的帧数
-  person_switch_frames: 6      # 连续多少帧指向新目标才换人
-  camera_width: 960
-  camera_height: 540
-  display_height: 720          # 摄像头窗口固定高度（宽度按画面比例自动算）
-
-pose:
-  min_kp: 8                    # 完整人形门槛（各动作可单独覆盖）
-  angle_spike_deg: 25.0        # Hampel 跳变阈值
-  depth_median_window: 3       # 深度零相位中值窗口
+  backend: auto
+  source: auto
+  camera_device: /dev/video0
+  camera_width: 640
+  camera_height: 480
+  camera_fourcc: MJPG
 
 exercises:
   squat:
-    adaptive: true             # 开场 3 秒自适应校准
-    min_rep_frames: 6          # 动作最少持续帧数
+    adaptive: true
+    min_rep_frames: 6
   curl:
-    min_kp: 6                  # 弯举只需肩/肘/腕
+    min_kp: 6
     down_angle: 60
     up_angle: 150
 
@@ -152,6 +243,8 @@ llm:
   stream: true
   timeout_sec: 15
 ```
+
+也可以用 `POSE_CONFIG=/path/to/config.yaml` 指定另一份配置。
 
 ---
 
@@ -165,126 +258,7 @@ llm:
 | 举手 | 肩-肘-腕 | 手腕高出肩膀 ≥ 0.6×上臂长 | 状态提醒型，5 秒内只报一次 |
 
 **深度指标**：深蹲取整轮采样的中值再求最小（零相位），避免单帧噪声把“半蹲”读成“标准”。
-可用 `tools/depth_calib.py` 做两点标定（站立 180° / 椅子坐姿 90°）把读数校到真实角度。
-
----
-
-## 架构
-
-```text
-┌──────────────┐   frames   ┌──────────────────┐   events   ┌─────────────────┐
-│ Camera/Video │ ─────────▶ │ YOLOv8-Pose 推理  │ ─────────▶ │ RuleEngine ×N    │
-│ (后台线程)    │            │ imgsz=640         │            │ 角度+状态机+抗噪  │
-└──────────────┘            └──────────────────┘            └────────┬────────┘
-                                                                     │ 结构化事件
-                      ┌──────────────────────────────────────────────┴────┐
-                      │  event_queue (线程安全) + 冷却/过期判断             │
-                      └───────────────┬───────────────────────────────────┘
-                                      ▼
-                        ┌──────────────────────────┐
-                        │ LLM Worker（独立线程）     │
-                        │ 流式 + 会话记忆 + 今日累计 │
-                        └────────────┬─────────────┘
-                                     ▼
-                    ┌────────────────────────────────┐
-                    │ OpenCV 叠加显示 + TTS 语音播报   │
-                    │ + 日志落盘 + 每日统计 CSV        │
-                    └────────────────────────────────┘
-```
-
-关键设计：**视觉线程与 LLM 线程完全分离**，LLM 再慢也不会卡画面。
-
----
-
-## 实测数据
-
-测试环境：RTX 5060 Laptop / i7 / 素材视频 720×1280。
-
-| 动作 / 指标 | 人工真值 | 程序识别 | 误差 | 测试视频 |
-|---|---|---|---|---|
-| 深蹲 | 72 | **72** | 0 | 素材视频（深蹲）.mp4（4302 帧 / 2.4 分钟） |
-| 开合跳 | 23 | **23** | 0 | 素材视频（开合跳1）.mp4（723 帧 / 24 秒） |
-| 高抬腿（左右合计） | 58 | 55 | −3 | 素材视频（高抬腿）.mp4（806 帧 / 27 秒） |
-| 哑铃弯举 | 11 | 10 | −1 | 素材视频（哑铃弯举）.mp4（964 帧 / 32 秒） |
-| 弯腿（浅蹲） | 12 | 13 | +1（开头抖动多计） | 素材视频（浅蹲）.mp4（807 帧 / 27 秒） |
-
-| 性能指标 | 结果 |
-|---|---|
-| 完整人形率（弯举视频） | **99.1%** |
-| 关键点推理耗时 | 12–13 ms/帧 |
-| 无窗口吞吐 | 60–80 FPS |
-| 带窗口吞吐 | ~25 FPS（约实时） |
-| LLM 首字延迟 | 0.38–0.88 s |
-| LLM 整句耗时 | 0.59–1.24 s |
-
-> 所有数字都对应一段具体视频和一个人工真值，可复跑验证：
-> `python pose_squat.py --source "素材视频（深蹲）.mp4" --no-show --no-voice`
->
-> 分辨率对计数几乎无影响：416 / 640 / 960 都能数到 72。
-> 但**深度读数**跨分辨率最大差 10.6°（单目 2D 的固有限制），需标定后使用绝对值。
-
----
-
-## 已知限制与边界
-
-按「能不能修」分成三类，比堆一张缺陷清单更有用。原先的两条（高抬腿误计、弓步串位）
-已经分别修掉和加上检测，其余要么是物理上限，要么需要更多数据，要么是主动取舍。
-
-### A. 物理上限（已缓解，不能消除）
-
-| 项 | 说明 | 已做的缓解 |
-|---|---|---|
-| 单目 2D 深度 | 同一段视频换分辨率，逐次深度中位数差 10.6°（416→71.6°、640→78.0°、960→67.4°）；机位与身高比例也影响绝对值 | 两点物理标定 `tools/depth_calib.py`（站立 180° / 椅坐 90°） |
-| 正面机位前缩 | 大腿朝镜头时投影变短，深度读数偏浅 | 画面提示与 README 都建议 **侧前方 45°** 架机位 |
-
-> 这两条不可能靠规则修掉：要绝对精度只能上 3D（MediaPipe `world_landmarks` / RTMPose 3D）。
-
-### B. 数据依赖（需要更多样本才能改善）
-
-| 项 | 现状 | 说明 |
-|---|---|---|
-| 微调模型的泛化 | 294 帧伪标签 + 40 帧人工修正训练的权重，在未见场景下完整人形率 0.975 → 0.816，因此**未启用** | 需要 ≥3 个场景 × 300–500 帧；工具链已就绪（`make_pose_dataset` / `import_xany_labels` / `train_pose` / `eval_pose`） |
-| 弓步时左右膝串位 | 模型会把同一膝盖判给左右两侧（COCO 缺这类遮挡样本），规则层修不掉 | 已有**兜底**：`side_check.py` 发现髋/膝左右顺序连续 8 帧相反就暂停计数并提示（实测正常动作最长 4 帧、弓步视频 70 帧，区分度足够）；根治仍需遮挡样本微调 |
-
-### C. 主动取舍（想清楚了不做）
-
-| 项 | 为什么不修 |
-|---|---|
-| 弯举 10/11 | 视频里有 2 次只回弹到 66.9°/65.6° 的半截动作、结尾 2 次没做完——真值本身处在灰区。实测把 `up_angle` 降到 145 或 `down_angle` 降到 55，计数反而掉到 **9** |
-| `--action-mode all` 的深蹲↔弯举误计 | 深蹲时手臂摆动会被弯举引擎记下约 8 次。修它要给多引擎加仲裁层，收益不如直接用 `--action-mode legs` / `arms` / 单动作 |
-| ONNX 未采用 | 本机 GPU 版 ORT 因 CUDA/cuDNN 版本回落 CPU，31.3 ms/帧 vs PyTorch 9.4 ms/帧；推理只占链路一小部分。边缘端部署再上 TensorRT EP，导出脚本已备好 |
-
----
-
-
-## 测试
-
-```powershell
-python -m pytest test_pose_rules.py test_pose_squat_runner.py test_person_select.py `
-                 test_batch_c.py test_session_stats.py test_reconnect.py `
-                 test_voice.py -q
-```
-
-**66 个用例**，覆盖：
-
-- 关节角计算、状态机计数、抗噪滤波、帧数门槛、深度标定
-- 多人选择与跟踪迟滞
-- YOLO pose 标签编解码、手写 IoU / NMS / Soft-NMS
-- 日志双写、每日统计合并写
-- 摄像头断线重连（注入假 capture）、语音队列顺序与背压
-- 两腿同时性判据（高抬腿不误计深蹲）、左右串位检测
-
-### 辅助工具
-
-| 工具 | 用途 |
-|---|---|
-| `tools/eval_pose.py` | 关键点质量评估（完整人形率、抖动、FPS） |
-| `tools/make_pose_dataset.py` | 视频 → YOLO pose 数据集 + 自动挑难帧 |
-| `tools/import_xany_labels.py` | 导回 X-AnyLabeling 的人工修正 |
-| `tools/train_pose.py` | 微调训练（支持 `--freeze` / `--lr0` 防过拟合） |
-| `tools/sweep_curl.py` | 弯举阈值网格搜索 |
-| `tools/depth_calib.py` | 深度两点标定 |
-| `tools/llm_check.py` | LLM 连通性自检 |
+可用 `scripts/depth_calib.py` 做两点标定（站立 180° / 椅子坐姿 90°）。
 
 ---
 
@@ -292,66 +266,52 @@ python -m pytest test_pose_rules.py test_pose_squat_runner.py test_person_select
 
 ```text
 .
-├── pose_squat.py              # 主程序：采集 → 推理 → 规则 → LLM → 显示
-├── config.py / config.yaml    # 配置默认值与用户配置
-├── pose_rules/                # 动作规则引擎
-│   ├── base.py                #   状态机、抗噪滤波、校准、骨架绘制
-│   ├── squat.py / curl.py     #   深蹲 / 弯举（计数型）
-│   ├── stand.py / hand_raise.py  # 站立 / 举手（提醒型）
-│   ├── registry.py            #   注册与配置分发
-│   └── labels.py              #   YOLO pose 标签编解码
-├── person_select.py           # 多人选择与 IoU 跟踪
-├── nms.py                     # 手写 IoU / NMS / Soft-NMS
-├── session_stats.py           # 日志落盘 + 每日统计
-├── voice.py                   # TTS 播报
-├── tools/                     # 评估、标注、训练、标定工具
-├── tests 7 个文件              # 66 个用例
-└── logs/ stats/ snapshots/    # 运行时产物（gitignore）
+├── configs/config.yaml          # 配置
+├── src/pose_squat_coach/        # 主包
+│   ├── app.py                   #   主循环 / HUD / 命令行
+│   ├── config.py                #   配置加载
+│   ├── voice.py                 #   语音（SAPI5 / espeak-ng）
+│   ├── stats.py                 #   日志与每日统计
+│   ├── camera/                  #   摄像头（V4L2 / DSHOW）与设备发现
+│   ├── inference/               #   推理后端：ultralytics / ONNX / TensorRT
+│   ├── rules/                   #   动作规则引擎
+│   ├── tracking/                #   多人选择、NMS、左右串位检测
+│   ├── feedback/                #   LLM 点评
+│   └── ui/                      #   中文文字叠加
+├── scripts/                     # 评估、标注、训练、标定、导出、构建引擎
+├── tests/                       # pytest 用例
+├── docs/                        # 技术博客与复盘
+├── requirements/                # 按平台拆分的依赖
+└── models/                      # 模型文件（gitignore）
 ```
 
 ---
 
-## 常见问题
+## 测试
 
-**Q：窗口显示不出来？**
-命令里带了 `--no-show`。去掉即可。
+```bash
+PYTHONPATH=src python -m pytest tests -q
+```
 
-**Q：一直提示「未检测到完整人形」？**
-后退到 1.5–2 米让全身入镜；提示会直接告诉你缺的是头还是脚。
-
-**Q：计数偏少？**
-先确认没戴遮挡关节的宽松衣服；再按下 `c` 重新校准；弯举类快速动作可适当减小 `min_rep_sec`。
-
-**Q：LLM 没反应？**
-先跑 `python tools\llm_check.py`，它会直接告诉你 Key 无效、地址不通还是模型名错误。没有 Key 不影响计数。
-
-**Q：CPU 能跑吗？**
-可以，约 15–20 FPS，建议 `imgsz: 416`。
+覆盖：关节角计算、状态机计数、抗噪滤波、帧数门槛、深度标定、多人选择与跟踪、
+YOLO pose 标签编解码、手写 IoU / NMS / Soft-NMS、日志双写、摄像头断线重连、语音队列。
 
 ---
 
-## 后续计划
+## 已知限制
 
-- [x] ONNX 导出 + onnxruntime 对比（结论：本机不采用，见「已知限制 8」）
-- [x] 摄像头断线自动重连、显存不足自动降级（`CameraSource` 重连 + OOM 后切 CPU）
-- [x] 结业复盘：对照 70 天路线逐条自评 → [结业复盘.md](结业复盘.md)
-- [ ] 更多场景数据微调，提升跨环境泛化
-- [x] 交叉误计抑制：深蹲加「两腿同时性（相位）」判据，高抬腿误计 18 → 0
-- [x] 技术博客 A（计数）：[从 84% 误判到 98.3%：一个实时动作计数器的七个坑](技术博客-动作计数.md)
-- [x] 技术博客 B（全景）：[从关键点到教练话术：一个「视觉 × LLM」健身应用的全景](技术博客-项目全景.md)
+- **单目 2D 深度**：换分辨率会带来约 10° 的绝对角度漂移，需要 `scripts/depth_calib.py` 标定。
+- **正面机位前缩**：大腿朝镜头时深度读数偏浅，建议侧前方 45° 架机位。
+- **Nano 性能**：实测 640×480 摄像头 + TensorRT 端到端约 7.4 FPS（纯推理约 10 FPS）；
+  4GB 内存下建议 `imgsz: 640` 起步，构建引擎时 `workspace` 不要超过 1024。
+- **ONNX 导出**：必须 `--opset 12`，否则 TensorRT 8.2 解析失败。
+- **pycuda**：JetPack 4.6 需要源码编译，首次部署耗时较长。
 
 ---
 
 ## 许可与致谢
 
 - 本仓库代码以 **AGPL-3.0** 发布，见 [LICENSE](LICENSE)。
-- 姿态估计依赖 [Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics)（AGPL-3.0），由 `requirements.txt` 通过 pip 安装，本仓库不携带其源码。
+- 姿态估计依赖 [Ultralytics YOLOv8](https://github.com/ultralytics/ultralytics)（AGPL-3.0），
+  由 `requirements.txt` 通过 pip 安装，本仓库不携带其源码。
 - 动作规则引擎、LLM 反馈链路、工具链、测试与文档为本项目原创。
-
-## 复现实测数据
-
-仓库不包含素材视频与模型权重（体积原因）。要复跑 README 里的计数对比：
-
-1. 把 `yolov8n-pose.pt` 放到仓库根目录（首次运行 `ultralytics` 也会自动下载）；
-2. 按 README「实测数据」表里标注的时长与动作录制视频，或用 `tools/make_pose_dataset.py` 生成数据集；
-3. `python pose_squat.py --source 你的视频.mp4 --no-show --no-voice --action-mode squat`。

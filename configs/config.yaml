@@ -1,0 +1,160 @@
+# ============================================================
+# pose_squat 配置文件
+# ------------------------------------------------------------
+# 阈值 / 模型路径 / LLM 参数等都集中在这里改。
+#
+# ⚠️ API Key 不要写进本文件！一律通过环境变量提供：
+#       Windows CMD:  set LLM_API_KEY=sk-xxxx
+#       PowerShell :  $env:LLM_API_KEY="sk-xxxx"
+#   程序里用 os.getenv("LLM_API_KEY") 读取，本文件永不落盘 Key。
+# ============================================================
+
+# 姿态估计模型
+model:
+  path: yolov8n-pose.pt      # PC / Windows：ultralytics 权重；不存在时会自动下载
+  onnx_path: models/yolov8n-pose.onnx    # 通用：ONNX 模型（PC 导出后拷到 Jetson）
+  engine_path: models/yolov8n-pose.engine  # Jetson：TensorRT 引擎（trtexec 构建）
+
+# 关键点通用参数
+pose:
+  conf_thres: 0.5            # 关键点置信度阈值，低于该值视为不可用、跳过
+  min_kp: 8                  # 完整人形至少要有的高置信关键点数；不够就暂停计数
+
+  # 抗噪（批次 A 移植）：两处滤波各管一头
+  #   实测（2.4 分钟素材视频、72 次深蹲）：imgsz=640 时开/关滤波计数完全一致（72=72）、
+  #   深度中位数也一致（78.0°）；只有降到 416 时滤波才会误伤约 6 次（72 → 66）。
+  #   所以：高分辨率（640）放心开着；纯 CPU 降到 320/416 时，把 angle_spike_deg 调到 35
+  #   或直接把 angle_median_window_sec 设成 0。
+  angle_median_window_sec: 0.12  # 实时角度离群抑制的窗口（秒），约 3~4 帧@30fps；0 关闭
+  angle_spike_deg: 25            # 偏离窗口中值超过这么多度即判为跳变、用中值顶替
+  depth_median_window: 3         # 本次动作深度的零相位中值窗（奇数）；1 关闭（退回逐帧 min）
+
+  # 深度两点标定：单目 2D 膝角会因大腿前缩系统性偏小，且随分辨率漂移
+  # （同一段素材 416/640/960 = 72.2/78.0/67.4°）。用两个物理锚点标定：
+  #   站立 = 180°，坐在椅子上（小腿垂直、大腿水平）= 90°
+  # 跑 tools/depth_calib.py --video calib.mp4 --write-config 会自动填这两行。
+  # 只影响上报的深度数字，不参与 UP/DOWN 阈值与计数。
+  depth_calib_a: 1.0             # true = a * measured + b
+  depth_calib_b: 0.0
+
+# 运行时：取流与推理（命令行参数 > 环境变量 > 本节 > 内置默认）
+runtime:
+  # 推理后端：auto = 先试 ultralytics，再试 onnxruntime，最后试 TensorRT
+  #   PC / Windows：ultralytics（需要 PyTorch）
+  #   Jetson Nano：onnx（需要 onnxruntime）或 tensorrt（需要 TensorRT + pycuda）
+  backend: auto
+  # 输入源：auto = 优先 camera_device；也可以写 "0"/"1" 或视频文件路径
+  source: auto
+  # Linux / Jetson 的摄像头设备。Astra Pro Plus 的 RGB 流是 UVC，通常是 /dev/video0；
+  # 用 `python -m pose_squat_coach --list-cameras` 确认。Windows 上会自动改用索引 0。
+  camera_device: /dev/video0
+  imgsz: 640                 # 推理输入尺寸（32 的倍数）；0 = 用原始分辨率。
+                             # 实测 RTX 5060 上 320/416/640/960 都是 9~10ms —— nano 模型
+                             # 太小、GPU 在等预处理，降分辨率换不到帧率，只会让关键点更糊。
+                             # 纯 CPU 机器反过来要降到 320/416（约 57 → 37 fps）。
+                             # 计数对分辨率免疫（素材视频 72 次：416→66(滤波开)/640→72/960→72）；
+                             # 但"绝对深度"会随分辨率漂移（416/640/960 = 71.6/78.0/67.4°），
+                             # 其中 960 的逐次一致性最好（标准差 6.8° vs 13.0°）。在意深度一致性
+                             # 可以上 960（12ms/帧）；只在意计数，640 是最省的最佳点。
+  flip: false                # 镜像画面（自练时更符合直觉）
+  device: null               # "0" / "cpu" / null(自动)
+  csv: ""                    # 每次动作落 CSV 的路径（留空则关闭）
+  show: true                 # 是否开窗口；false = 无头批处理视频
+  # 摄像头采集参数。Astra Pro Plus 的 RGB 流支持
+  # 640x480 / 1280x720 / 1920x1080 @30fps（MJPG）；640x480 对姿态识别够用、延迟最低。
+  camera_width: 640          # 采集宽度
+  camera_height: 480         # 采集高度
+  camera_fourcc: MJPG        # 采集格式，MJPG 画质/帧率更稳；留空 = 不指定
+  person_conf: 0.35          # 判定“画面里有几个人”的检测框置信度阈值（过滤误检的“第二个人”）。
+                             # 0.5 会把“完整人形率”压到 97%，实测降到 0.35 后弯举视频
+                             # 的通过率接近 100%，且不影响深蹲计数。
+  # 显示窗口（只影响观感，不影响检测）：
+  #   * 摄像头模式：固定用 display_width × display_height，方便检查全身构图；
+  #   * 视频文件：忽略这两项，按视频原始分辨率显示。
+  display_width: 1280
+  display_height: 720
+  # 多人时锁定同一个人：别人再大也不换；目标短暂丢失时保持沉默，确认丢失才接管
+  person_lock: true
+  person_iou: 0.25           # 与上一帧目标框的 IoU 阈值
+  person_lost_frames: 5     # 匹配不上后坚持不换人的帧数（30fps ≈ 0.2s）。
+                             # 单人在画面时调小可减少“框抖一下就不出数”的合并。
+  person_switch_frames: 6    # 确认换人需要连续多少帧指向同一个新目标
+  side_check_frames: 8       # 左右腿串位检测：连续多少帧「膝的左右顺序」与髋相反就暂停计数
+                             # 实测正常动作最长 4 帧、含弓步的视频 70 帧；0 = 关闭
+
+# 各动作的判定阈值（以后新增动作，在这里加一节即可）
+exercises:
+  squat:
+    down_angle: 90           # 关节角度 < 该值 -> 判为“到位/蹲下”（adaptive=true 时被校准值覆盖）
+    up_angle: 160            # 关节角度 > 该值 -> 判为“还原/站起”（adaptive=true 时被校准值覆盖）
+    adaptive: true           # 自适应阈值：开场前 calibrate_sec 秒站立不动自动校准
+    calibrate_sec: 3         # 校准时长（秒）；这期间只采集站立角、不计数
+    calib_min_angle: 140     # 校准只采信 >= 该角度的样本（人在蹲/在走时的样本一律丢弃）
+    down_ratio: 0.6          # DOWN_ANGLE = 站立角 × 该比例（0.6 = 站姿的 60%）
+    up_margin_deg: 10        # UP_ANGLE = 站立角中位数 - 该余量；太大/太小都会漏计
+
+    min_rep_sec: 0.5         # 防作弊：一次深蹲（离开站立->回到站立）最短耗时，低于此值不计数
+    min_rep_frames: 6        # 防作弊：一次深蹲至少看到 6 个有效帧。低帧率下 3 帧跳变也能
+                             # 凑够 0.5s（5fps × 3 帧 = 0.6s），只按时间拦不住
+    symmetry_tol_deg: 20     # 左右对称性：两腿角度差 > 20° 判为“动作不标准”
+    both_legs_lag_deg: 15    # 两腿「同时性」判据：最深那一刻另一条腿离它自己的最低点
+                             # 还差 > 15°、且左右差 > symmetry_tol 时，判为单腿动作
+                             # （高抬腿左右交替）不计深蹲。调大更宽松
+    symmetry_enforce: false  # false=不标准也照常计数（只在 HUD 提示）；true=不标准就不计数
+    rep_timeout_sec: 15      # 一次动作超过这么久没回到站立（人走开/停半路）即作废，避免污染下一次
+  curl:
+    min_kp: 6
+    recover_rise_deg: 0      # 试验：从最低点回升 N° 也算复位（0=关闭）。
+                             # 实测本视频 10 → 8 次，反而变差，故默认关闭。                # 弯举只用到肩/肘/腕 6 个点，头脚不在画面里也应照常计数
+    down_angle: 60           # 肘角 < 该值 -> 弯举到位（实测 50° 太严：同段视频 10 次 vs 阈值 60 时 11 次）
+    up_angle: 150            # 肘角 > 该值 -> 手臂伸直
+    min_rep_sec: 0.6         # 防作弊：一次弯举（伸直->到位->伸直）最短耗时，低于此值不计数
+  shallow_squat:
+    min_kp: 6                # 和深蹲一样只看髋/膝/踝
+    down_angle: 145          # 膝盖弯到 145° 以下算做到（实测浅蹲最低约 135-140°）
+    up_angle: 168            # 回到 168° 以上算一次
+    min_rep_frames: 6
+  stand:
+    min_kp: 6                # 站立只看髋/膝/踝 6 个点
+    up_angle: 150            # 膝盖角 > 该值 -> 判为站立（调到 150 更容易/更及时判为站直）
+    dedup_sec: 3             # 状态提醒最短间隔（站立 3 秒内只报一次）
+  hand_raise:
+    dedup_sec: 5             # 状态提醒最短间隔（举手 5 秒内只报一次）
+
+# 同时启用的动作（多规则并行；顺序即 HUD 的显示顺序）
+# 默认只开「深蹲」：四个动作同时开时会抢同一个 LLM 冷却、互相挤掉点评，
+# 而且站立/举手会在你站着不动时被反复触发。想多练，按需加回来即可，例如：
+#   - squat
+#   - curl
+active_exercises:
+  - squat
+
+# LLM 实时教练（OpenAI 兼容接口，默认 DeepSeek）
+llm:
+  base_url: https://api.deepseek.com/v1
+  model: deepseek-chat
+  # api_key 不在此配置，见文件顶部说明（环境变量 LLM_API_KEY）
+  timeout_sec: 15
+  temperature: 0.7
+  max_tokens: 60
+  stream: true             # 流式输出：首字更快，不会让冷却期空等整句
+                           # 兼容 Ollama：base_url 改 http://localhost:11434/v1
+
+# 反馈节奏
+feedback:
+  cooldown_sec: 8            # 两条点评最小间隔
+  show_sec: 5                # 单条点评在屏上停留时长
+
+# 语音播报（Windows：SAPI5；Linux / Jetson：espeak-ng，离线）
+voice:
+  enabled: true              # 总开关；也可以用 --voice / --no-voice 临时覆盖
+  backend: auto              # auto / sapi / espeak / none（none = 不出声，便于安静调试）
+  voice: ""                  # 留空自动选中文；Linux 默认 cmn（espeak-ng 的普通话音色）
+  rate: 165                 # 语速
+  volume: 1.0                # 音量 0~1
+  announce_reps: true        # 每次动作报数：“第 12 次”
+  announce_feedback: true    # 播报教练点评（报数优先，点评排队）
+  greet: true                # 启动时播一句“语音播报已开启”，方便确认音频通路
+  beep: true                 # 每次计数“滴”一声（独立于 TTS，语音失败也能响）
+  beep_freq: 880             # 提示音频率（Hz）
+  beep_ms: 180               # 提示音时长（毫秒）
