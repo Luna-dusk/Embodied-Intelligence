@@ -1,0 +1,25 @@
+# 人脸识别 F1（检测）配置
+# 命令行参数优先于这里；相对路径相对项目根目录（increment1-vision/）。
+
+model:
+  # 检测器：SCRFD-500M。PC 用 onnx，板子用 trtexec 建出来的 engine。
+  det_onnx: models/det_500m.onnx
+  det_engine: models/det_500m.engine
+  # 识别模型 F2 才用，先占位
+  rec_onnx: models/w600k_mbf.onnx
+  rec_engine: models/w600k_mbf.engine
+
+  input_size: 640       # 检测输入边长；引擎的静态尺寸优先
+  det_thresh: 0.5       # 检测分数下限（实测大侧脸 0.59，先用 0.5）
+  nms_thresh: 0.4       # 重叠框合并
+
+runtime:
+  backend: auto         # auto / tensorrt / onnxruntime；auto 按文件扩展名选
+  source: auto          # auto / 0 / /dev/video0 / http://.../stream.mjpg / 视频 / 图片
+  camera_device: /dev/video0
+  camera_width: 640
+  camera_height: 480
+  camera_fourcc: MJPG
+  show: true            # 无显示环境（板子）会自动关掉
+  snapshot_dir: ""      # 填目录则按 snapshot_every 存标注图
+  snapshot_every: 0     # 秒；0 = 不存

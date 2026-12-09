@@ -1,0 +1,12 @@
+# 运行时产物
+__pycache__/
+*.py[cod]
+.pytest_cache/
+logs/
+
+# 模型与引擎：体积大，按 README 自行准备（根仓库 .gitignore 也已忽略）
+models/*.onnx
+models/*.engine
+
+# 人脸库（F2 起）：生物特征数据，绝不提交
+data/

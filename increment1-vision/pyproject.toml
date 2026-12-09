@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=40.8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vision-face"
+version = "0.1.0"
+description = "Jetson Nano 人脸识别（F1：SCRFD 检测）"
+requires-python = ">=3.6"
+dependencies = [
+    "numpy",
+    "opencv-python",
+    "PyYAML",
+]
+
+[project.scripts]
+vision-face = "vision_face.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
