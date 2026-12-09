@@ -86,6 +86,7 @@
         }
         llm.className = data.llm ? "pill" : "pill ghost";
 
+        setText("btnFlip", "镜像：" + (data.flip ? "开" : "关"));
         setText("backend", "后端 " + (data.backend || "--"));
         setText("backend2", data.backend || "--");
         setText("source", data.source || "--");
@@ -116,6 +117,7 @@
 
   $("btnReset").addEventListener("click", function () { post("/api/reset"); });
   $("btnCalib").addEventListener("click", function () { post("/api/recalibrate"); });
+  $("btnFlip").addEventListener("click", function () { post("/api/flip"); });
 
   setInterval(tick, 500);
   tick();

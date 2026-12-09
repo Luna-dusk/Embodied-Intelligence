@@ -153,11 +153,11 @@ body {
 .feedback.stale { opacity: 0.5; }
 .feedback-meta { margin-top: 10px; font-size: 12px; color: var(--muted); }
 
-.controls { display: flex; gap: 12px; }
+.controls { display: flex; gap: 8px; }
 .btn {
-  flex: 1; padding: 12px 14px; border-radius: 12px; cursor: pointer;
+  flex: 1 1 0; min-width: 0; padding: 10px 6px; border-radius: 12px; cursor: pointer;
   background: var(--panel-2); color: var(--text);
-  border: 1px solid var(--line); font-size: 14px;
+  border: 1px solid var(--line); font-size: 13px; white-space: nowrap;
   transition: transform 0.08s ease, border-color 0.15s ease;
 }
 .btn:hover { border-color: #3b475c; }

@@ -159,8 +159,9 @@ class LocalCamera(object):
 
 
 class Dashboard(object):
-    def __init__(self, cfg, source, imgsz, width, height, fourcc):
+    def __init__(self, cfg, source, imgsz, width, height, fourcc, flip=True):
         self.cfg = cfg
+        self.flip = bool(flip)
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.runtime = cfg.get("runtime") or {}
@@ -229,15 +230,23 @@ class Dashboard(object):
                     if event.get("type") == "warning":
                         continue
                     self._on_rep(eng, event)
-                if valid:
-                    frame = eng.draw_skeleton(frame, keypoints)
+
+            # 显示可以镜像（自拍视角），但计数/左右判定用未镜像的原始关键点。
+            display = cv2.flip(frame, 1) if self.flip else frame
+            kp_draw = keypoints
+            if self.flip and keypoints is not None:
+                kp_draw = keypoints.copy()
+                kp_draw[:, 0] = (display.shape[1] - 1) - kp_draw[:, 0]
+            if valid and kp_draw is not None:
+                for eng in self.engines:
+                    display = eng.draw_skeleton(display, kp_draw)
 
             with self.lock:
                 self.persons = persons
                 self.valid = valid
                 self.side_ok = side_ok
-            self._draw_hud(frame)
-            self._push_jpeg(frame)
+            self._draw_hud(display)
+            self._push_jpeg(display)
 
             now = time.time()
             self._times.append(now)
@@ -303,6 +312,7 @@ class Dashboard(object):
                 "llm_used": self.llm_used,
                 "backend": getattr(self.backend, "name", "?"),
                 "source": self.source_desc,
+                "flip": self.flip,
                 "uptime": round(time.time() - self.started_at, 1),
             }
         payload["counts"] = {e.name: e.count for e in self.engines}
@@ -321,6 +331,11 @@ class Dashboard(object):
             restart = getattr(eng, "restart_calibration", None)
             if restart:
                 restart()
+
+    def toggle_flip(self):
+        with self.lock:
+            self.flip = not self.flip
+        return self.flip
 
     def stop_all(self):
         self.stop.set()
@@ -349,6 +364,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/recalibrate":
             self.dashboard.recalibrate()
             return self._json({"ok": True})
+        if self.path == "/api/flip":
+            return self._json({"ok": True, "flip": self.dashboard.toggle_flip()})
         self.send_error(404)
 
     def _file(self, path, content_type):
@@ -433,6 +450,10 @@ def main(argv=None):
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--fourcc", default="MJPG")
+    parser.add_argument("--flip", dest="flip", action="store_true", default=True,
+                        help="镜像画面（默认开，符合自拍视角）")
+    parser.add_argument("--no-flip", dest="flip", action="store_false",
+                        help="关闭镜像")
     args = parser.parse_args(argv)
 
     cfg = load_config()
@@ -440,7 +461,8 @@ def main(argv=None):
         cfg.setdefault("runtime", {})["backend"] = args.backend
 
     source = build_source(args.source, cfg, args.width, args.height, args.fourcc)
-    dashboard = Dashboard(cfg, source, args.imgsz, args.width, args.height, args.fourcc)
+    dashboard = Dashboard(cfg, source, args.imgsz, args.width, args.height,
+                          args.fourcc, flip=args.flip)
     dashboard.imgsz = args.imgsz
     Handler.dashboard = dashboard
     server = ThreadingHTTPServer((args.host, args.port), Handler)
