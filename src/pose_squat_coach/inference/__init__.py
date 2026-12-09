@@ -40,8 +40,8 @@ def create_backend(cfg, model_path=None, imgsz=640, device=None):
 
     if name in ("auto", "ultralytics"):
         from .ultralytics_backend import UltralyticsBackend
-        backend = _try("ultralytics", lambda: UltralyticsBackend(
-            model_path or model_cfg.get("path") or "yolov8n-pose.pt", device))
+        pt_path = _resolve(model_path or model_cfg.get("path") or "yolov8n-pose.pt")
+        backend = _try("ultralytics", lambda: UltralyticsBackend(pt_path, device))
         if backend is not None:
             return backend
         if name == "ultralytics":

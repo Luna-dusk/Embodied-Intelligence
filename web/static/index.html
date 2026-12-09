@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>深蹲教练 · 实时看板</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <h1>深蹲教练 <span>实时看板</span></h1>
+    </div>
+    <div class="topmeta">
+      <span id="llm" class="pill">DeepSeek 检查中</span>
+      <span id="backend" class="pill ghost">后端 --</span>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="video-card">
+      <div class="video-wrap">
+        <img id="stream" class="stream" src="/stream.mjpg" alt="实时摄像头画面">
+        <div class="overlay">
+          <div class="badge"><span class="live-dot"></span>LIVE</div>
+          <div class="badge">FPS <b id="fps">--</b></div>
+          <div class="badge">人数 <b id="persons">--</b></div>
+        </div>
+        <div id="videoError" class="video-error hidden">视频流未连接<br><span>确认板子上的 board_stream.py 已启动</span></div>
+      </div>
+      <div class="valid-row">
+        <span id="validBadge" class="badge ok">等待画面</span>
+        <span id="sideBadge" class="badge ghost">左右检查 --</span>
+        <span id="uptime" class="muted">--</span>
+      </div>
+    </section>
+
+    <aside class="side">
+      <section class="card count-card">
+        <div class="card-title">完成次数</div>
+        <div id="counts" class="counts">
+          <div class="count-item">
+            <div class="count-value" id="count-squat">0</div>
+            <div class="count-label" id="label-squat">深蹲</div>
+          </div>
+        </div>
+        <div class="angle-row">
+          <span>关节角</span>
+          <b id="angle">--</b>
+        </div>
+      </section>
+
+      <section class="card feedback-card">
+        <div class="card-title">教练点评</div>
+        <blockquote id="feedback" class="feedback">做一个深蹲，我开始点评。</blockquote>
+        <div class="feedback-meta" id="feedbackMeta"></div>
+      </section>
+
+      <section class="card controls">
+        <button id="btnReset" class="btn">计数清零</button>
+        <button id="btnCalib" class="btn primary">重新校准</button>
+      </section>
+
+      <section class="card meta-card">
+        <div><span>视频源</span><b id="source">--</b></div>
+        <div><span>推理后端</span><b id="backend2">--</b></div>
+      </section>
+    </aside>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

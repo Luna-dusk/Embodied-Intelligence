@@ -26,3 +26,8 @@ venv/
 .idea/
 .DS_Store
 Thumbs.db
+
+# ---- Web 仪表盘的本地密钥（不提交）----
+.env
+.env.*
+!.env.example
