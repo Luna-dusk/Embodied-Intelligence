@@ -3,7 +3,7 @@
 
 import numpy as np
 
-from .postprocess import decode_pose, letterbox
+from .postprocess import decode_pose, preprocess_pose
 
 
 class OnnxBackend(object):
@@ -26,9 +26,8 @@ class OnnxBackend(object):
 
     def predict(self, frame, imgsz=None):
         size = int(self.imgsz)
-        img, ratio, pad_w, pad_h = letterbox(frame, size)
-        tensor = img[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 255.0
-        output = self.session.run(None, {self.input_name: np.ascontiguousarray(tensor)})[0]
+        tensor, ratio, pad_w, pad_h = preprocess_pose(frame, size)
+        output = self.session.run(None, {self.input_name: tensor})[0]
         return decode_pose(output, conf_thres=0.35, iou_thres=0.45,
                            ratio=ratio, pad_w=pad_w, pad_h=pad_h,
                            orig_shape=frame.shape)

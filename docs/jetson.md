@@ -83,8 +83,20 @@ PYTHONPATH=src python3 -m pose_squat_coach --backend tensorrt --source /dev/vide
 | 摄像头采集（640×480 MJPG） | 20.9 FPS |
 | ONNX 推理（PC，CPU） | 40 ms/帧（约 23 FPS） |
 | TensorRT 引擎构建（FP16，workspace 1024） | 约 13 分钟 |
-| TensorRT 推理（640×640 静态图） | 100 ms/帧（约 10 FPS） |
-| 端到端（Astra 640×480 + TensorRT + 后处理） | 7.4 FPS（8 秒 60 帧） |
+| TensorRT 推理（640×640 静态图，含前处理/后处理） | 76 ms/帧（约 13 FPS） |
+| 端到端（Astra 640×480 + TensorRT + 后处理） | 9.2 FPS（8 秒 75 帧） |
+
+耗时拆解（640×640）：
+
+| 阶段 | 耗时 |
+|---|---|
+| 前处理（letterbox + blobFromImage） | 约 7 ms |
+| TensorRT 引擎 | 约 56 ms |
+| 后处理（解码 + NMS） | 约 6 ms |
+| 应用层（画图、规则、采集线程） | 约 20–30 ms |
+
+前处理最初用 numpy 的 transpose/astype/除法，约 34 ms；换成 `cv2.copyMakeBorder` +
+`cv2.dnn.blobFromImage` 后降到约 7 ms，检测结果不变。
 
 > 测试图用的是 ultralytics 的 `bus.jpg`，板子上检测到 3 个人，框与 ONNX 结果一致
 > （误差 < 1 像素）。端到端测试时镜头前没有人，所以没有触发计数；完整计数流程

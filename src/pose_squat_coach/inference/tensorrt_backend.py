@@ -10,7 +10,7 @@ import os
 
 import numpy as np
 
-from .postprocess import decode_pose, letterbox
+from .postprocess import decode_pose, preprocess_pose
 
 
 class TensorRTBackend(object):
@@ -63,9 +63,7 @@ class TensorRTBackend(object):
 
     def predict(self, frame, imgsz=None):
         size = int(self.imgsz)
-        img, ratio, pad_w, pad_h = letterbox(frame, size)
-        tensor = img[:, :, ::-1].transpose(2, 0, 1)[None].astype(np.float32) / 255.0
-        tensor = np.ascontiguousarray(tensor)
+        tensor, ratio, pad_w, pad_h = preprocess_pose(frame, size)
 
         import pycuda.driver as cuda
         cuda.memcpy_htod_async(self.d_input, tensor, self.stream)
