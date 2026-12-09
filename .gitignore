@@ -44,3 +44,10 @@ logs/
 *.swp
 .DS_Store
 *~
+
+# 本机环境配置（launch.json 里是本机绝对路径）
+.claude/launch.json
+.claude/settings.local.json
+
+# 第三方项目（独立仓库，有自己的分支）
+pose-squat-coach/
